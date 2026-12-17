@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.3.0
+// @version      2.4.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -195,7 +195,7 @@
     if (window.WPP && (window.WPP.isReady || window.WPP.chat)) {
       if (window.WPP.loader && window.WPP.loader.onReady) window.WPP.loader.onReady(installHooks);
       else installHooks();
-      setTimeout(installHooks, 5000); setTimeout(installHooks, 20000);
+      setTimeout(installHooks, 5000); setTimeout(installHooks, 20000); setInterval(function(){ if(state.hooks.length<6) installHooks(); updateBadge(); }, 60000);
     } else if (tries < 60) setTimeout(function () { waitForWPP(tries + 1); }, 1000);
     else { log('WARNING: WA-JS never ready'); updateBadge(); }
   }
@@ -493,7 +493,7 @@
     updateBadge(); decorate();
     new MutationObserver(function () {
       clearTimeout(decorateTimer);
-      decorateTimer = setTimeout(function () { decorate(); domScan(); }, 400);
+      decorateTimer = setTimeout(function () { decorate(); domScan(); }, 800);
     }).observe(document.body, { childList: true, subtree: true });
   }
   // DOM fallback: remember visible message text by data-id, detect edits/deleted placeholders
