@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.4.0
+// @version      2.5.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -362,7 +362,7 @@
           var chatLabel = m.chatId === 'status@broadcast' ? 'Status' : nameCache[m.chatId];
           var where = chatLabel && chatLabel !== who ? ' in ' + chatLabel : '';
           html += '<div style="border-top:1px solid #333;padding:6px 0">' +
-            '<b>' + esc(who) + esc(where) + '</b> <span style="float:right"><span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">ignore</span> <span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span><br>' +
+            '<b>' + esc(who) + esc(where) + '</b> <span style="float:right"><span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">' + ((window.__wasIgnoreList||[]).indexOf(m.chatId)>-1||(window.__wasIgnoreList||[]).indexOf(m.author)>-1 ? 'unignore' : 'ignore') + '</span> <span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span><br>' +
             (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
             (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
             '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>';
@@ -376,7 +376,9 @@
             btn.onclick = function () {
               var m = msgs[Number(btn.getAttribute('data-ignore'))]; if (!m) return;
               var list = window.__wasIgnoreList || [];
-              [m.chatId, m.author].forEach(function (j) { if (j && list.indexOf(j) < 0) list.push(j); });
+              var already = list.indexOf(m.chatId) > -1 || list.indexOf(m.author) > -1;
+              if (already) list = list.filter(function (j) { return j !== m.chatId && j !== m.author; });
+              else [m.chatId, m.author].forEach(function (j) { if (j && list.indexOf(j) < 0) list.push(j); });
               idb.putSetting('ignoreList', list).then(renderHistory);
             };
           });
