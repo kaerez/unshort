@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      4.3.0
+// @version      4.4.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.3.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.4.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -465,7 +465,7 @@
     var media;
     if (/^video/.test(blob.type)) { media = document.createElement('video'); media.controls = true; media.autoplay = true; }
     else if (/^audio/.test(blob.type)) { media = document.createElement('audio'); media.controls = true; media.autoplay = true; }
-    else { media = document.createElement('img'); }
+    else if (/pdf/.test(blob.type)) { media = document.createElement('embed'); media.type='application/pdf'; media.style.width='92vw'; media.style.height='92vh'; } else { media = document.createElement('img'); }
     media.src = url; media.style.maxWidth = '92vw'; media.style.maxHeight = '92vh';
     wrap.appendChild(media);
     wrap.onclick = function () { URL.revokeObjectURL(url); wrap.remove(); }; wrap.tabIndex=-1; wrap.focus(); document.addEventListener('keydown',function escH(e){if(e.key==='Escape'){e.stopPropagation();e.preventDefault();wrap.remove();document.removeEventListener('keydown',escH,true);}},true);
