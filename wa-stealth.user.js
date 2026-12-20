@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      3.8.0
+// @version      3.9.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v3.8.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v3.9.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -476,9 +476,9 @@
     var b = document.createElement('button');
     b.textContent = label; b.title = title; b.setAttribute('data-was', label);
     b.style.cssText = 'font:10px system-ui;margin:2px;padding:2px 6px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;opacity:.9';
+    container.style.position = container.style.position || 'relative'; container.style.overflow='visible';
     var off = container.querySelectorAll('[data-was]').length * 50;
-    var r = container.getBoundingClientRect();
-    b.style.cssText += ';position:fixed;top:' + (r.top + 2) + 'px;left:' + (r.right + 50 + off) + 'px;z-index:99999;white-space:nowrap';
+    b.style.cssText += ';position:absolute;top:2px;left:calc(100% + ' + (50 + off) + 'px);z-index:99999;white-space:nowrap';
     b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); fn(b); });
     container.appendChild(b);
   }
