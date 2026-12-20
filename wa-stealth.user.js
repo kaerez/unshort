@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.9.0
+// @version      3.0.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v2.9.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v3.0.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -468,7 +468,7 @@
     else { media = document.createElement('img'); }
     media.src = url; media.style.maxWidth = '92vw'; media.style.maxHeight = '92vh';
     wrap.appendChild(media);
-    wrap.onclick = function () { URL.revokeObjectURL(url); wrap.remove(); };
+    wrap.onclick = function () { URL.revokeObjectURL(url); wrap.remove(); }; wrap.tabIndex=-1; wrap.focus(); wrap.onkeydown=function(e){if(e.key==='Escape'){e.stopPropagation();wrap.remove();}};
     document.body.appendChild(wrap);
   }
   function addBtn(container, label, title, fn) {
@@ -495,8 +495,8 @@
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       if (host.querySelector('[data-testid*="audio"], [data-testid*="ptt"], [data-testid*="voice"]')) return;
-      addBtn(host, 'stealth view', 'Download-first viewer, no open/read mark', function () { downloadBlob(id).then(viewBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image|pdf/.test(c.blob.type);}).pop(); if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
-      addBtn(host, 'stealth dl', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image|pdf/.test(c.blob.type);}).pop(); if(cap) saveBlob(cap.blob); else waConfirm('Download failed: ' + e.message, function(){}); }); });
+      addBtn(host, 'stealth view', 'Download-first viewer, no open/read mark', function () { downloadBlob(id).then(viewBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image/.test(c.blob.type);}).pop(); if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
+      addBtn(host, 'stealth dl', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image/.test(c.blob.type);}).pop(); if(cap) saveBlob(cap.blob); else waConfirm('Download failed: ' + e.message, function(){}); }); });
     });
     // View-once placeholders: explain, never bypass
     document.querySelectorAll('[data-testid*="view-once"], [data-testid*="view_once"]').forEach(function (el) {
