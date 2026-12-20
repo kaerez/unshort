@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      5.1.0
+// @version      5.2.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v5.1.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v5.2.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -498,6 +498,7 @@
       host.dataset.wasLeft = (el.getBoundingClientRect().right - host.getBoundingClientRect().left) + 'px'; addBtn(host, 'View', 'Download-first viewer, no open/read mark', function () { var imgEl=(el.tagName==='IMG'?el:host.querySelector('img')); if(/\.pdf/i.test(host.textContent||'')) downloadBlob(id).then(viewBlob).catch(function(e){waConfirm('View failed: '+e.message,function(){});}); else if(imgEl && imgEl.src) viewBlob(new Blob([],{type:'image/png'}), imgEl.src); else downloadBlob(id).then(viewBlob).catch(function (e) { var cap=null; if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
       addBtn(host, 'Download', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image/.test(c.blob.type);}).pop(); if(cap) saveBlob(cap.blob); else waConfirm('Download failed: ' + e.message, function(){}); }); });
     });
+    try{ document.querySelectorAll('[data-testid="msg-container"]').forEach(function(host){ var t=host.textContent||''; if(!/This message was deleted/i.test(t)) return; host.dataset.wasLeft=host.getBoundingClientRect().width+'px'; addBtn(host,'History','Prior if captured',function(){ openPanel(); }); }); }catch(e){}
     // View-once placeholders: explain, never bypass
     document.querySelectorAll('[data-testid*="view-once"], [data-testid*="view_once"]').forEach(function (el) {
       var host = el.parentElement; if (!host) return;
