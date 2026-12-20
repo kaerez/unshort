@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.6.1
+// @version      2.7.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v2.6.1, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v2.7.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -327,7 +327,7 @@
     var old=document.getElementById('wa-stealth-confirm'); if(old) old.remove();
     var d=document.createElement('div'); d.id='wa-stealth-confirm';
     d.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:2147483647;display:flex;align-items:center;justify-content:center';
-    d.innerHTML='<div style="background:#1f2c34;color:#e9edef;padding:20px;border-radius:12px;max-width:320px;font:14px sans-serif"><div style="margin-bottom:16px">'+msg+'</div><button id="was-ok" style="background:#f15c6d;color:#fff;border:0;padding:8px 16px;border-radius:8px;margin-right:8px;cursor:pointer">Delete</button><button id="was-cancel" style="background:#2a3942;color:#e9edef;border:0;padding:8px 16px;border-radius:8px;cursor:pointer">Cancel</button></div>';
+    d.innerHTML='<div style="background:#1f2c34;color:#e9edef;padding:20px;border-radius:12px;max-width:320px;font:14px sans-serif"><div style="margin-bottom:16px">'+msg+'</div><button id="was-ok" style="background:#f15c6d;color:#fff;border:0;padding:8px 16px;border-radius:8px;margin-right:8px;cursor:pointer">OK</button><button id="was-cancel" style="background:#2a3942;color:#e9edef;border:0;padding:8px 16px;border-radius:8px;cursor:pointer">Cancel</button></div>';
     document.body.appendChild(d);
     d.querySelector('#was-ok').onclick=function(){d.remove();cb();};
     d.querySelector('#was-cancel').onclick=function(){d.remove();};
@@ -400,7 +400,7 @@
               var m = msgs[Number(btn.getAttribute('data-media'))]; if (!m) return;
               downloadBlob(m.id, m.chatId).then(function (b) {
                 if (/^audio/.test(b.type)) playBlob(b); else viewBlob(b);
-              }).catch(function (e) { alert('Media unavailable (deleted or not downloaded): ' + e.message); });
+              }).catch(function (e) { waConfirm('Media unavailable (deleted or not downloaded): ' + e.message, function(){}); });
             };
           });
           el.querySelectorAll('[data-del]').forEach(function (btn) {
@@ -486,20 +486,20 @@
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       var bubble = host.querySelector('div') || host;
-      addBtn(bubble, 'Stealth', 'Download and play here, no played receipt', function () { downloadBlob(id).then(playBlob).catch(function (e) { log('rich_response, using captured audio'); var pb = host.querySelector('button[aria-label*="Play" i], button[aria-label*="play" i], [data-testid*="play" i]'); var cap=capturedBlobs[capturedBlobs.length-1]; if (cap && cap.blob) { log('playing captured blob', cap.blob.type, cap.blob.size); playBlob(cap.blob); } else if (pb) { pb.click(); log('native play clicked, markPlayed hook active'); } else alert('Stealth play failed: ' + e.message); }); });
+      addBtn(bubble, 'Stealth', 'Download and play here, no played receipt', function () { downloadBlob(id).then(playBlob).catch(function (e) { log('rich_response, using captured audio'); var pb = host.querySelector('button[aria-label*="Play" i], button[aria-label*="play" i], [data-testid*="play" i]'); var cap=capturedBlobs[capturedBlobs.length-1]; if (cap && cap.blob) { log('playing captured blob', cap.blob.type, cap.blob.size); playBlob(cap.blob); } else if (pb) { pb.click(); log('native play clicked, markPlayed hook active'); } else waConfirm('Stealth play failed: ' + e.message, function(){}); }); });
     });
     // Media thumbnails
     document.querySelectorAll('img[src^="blob:"], video').forEach(function (el) {
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       if (host.querySelector('[data-testid*="audio"], [data-testid*="ptt"], [data-testid*="voice"]')) return;
-      addBtn(host, 'stealth view', 'Download-first viewer, no open/read mark', function () { downloadBlob(id).then(viewBlob).catch(function (e) { alert('View failed: ' + e.message); }); });
-      addBtn(host, 'stealth dl', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { alert('Download failed: ' + e.message); }); });
+      addBtn(host, 'stealth view', 'Download-first viewer, no open/read mark', function () { downloadBlob(id).then(viewBlob).catch(function (e) { waConfirm('View failed: ' + e.message, function(){}); }); });
+      addBtn(host, 'stealth dl', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { waConfirm('Download failed: ' + e.message, function(){}); }); });
     });
     // View-once placeholders: explain, never bypass
     document.querySelectorAll('[data-testid*="view-once"], [data-testid*="view_once"]').forEach(function (el) {
       var host = el.parentElement; if (!host) return;
-      addBtn(host, 'view-once?', 'Why this cannot open on web', function () { alert('View-once media cannot be opened on WhatsApp Web, phone only. Stealth does not bypass this.'); });
+      addBtn(host, 'view-once?', 'Why this cannot open on web', function () { waConfirm('View-once media cannot be opened on WhatsApp Web, phone only. Stealth does not bypass this.', function(){}); });
     });
   }
   var decorateTimer = null;
