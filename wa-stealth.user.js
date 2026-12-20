@@ -472,7 +472,7 @@
     document.body.appendChild(wrap);
   }
   function addBtn(container, label, title, fn) {
-    if (container.querySelector('[data-was="' + label + '"]')) return;
+    if (container.querySelector('[data-was="' + label + '"]') || (container.getAttribute('data-id')||'').indexOf('true_')===0) return;
     var b = document.createElement('button');
     b.textContent = label; b.title = title; b.setAttribute('data-was', label);
     b.style.cssText = 'font:10px system-ui;margin:2px;padding:2px 6px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;opacity:.9';
@@ -498,6 +498,7 @@
       host.dataset.wasLeft = (el.getBoundingClientRect().right - host.getBoundingClientRect().left) + 'px'; addBtn(host, 'View', 'Download-first viewer, no open/read mark', function () { var imgEl=(el.tagName==='IMG'?el:host.querySelector('img')); if(/\.pdf/i.test(host.textContent||'')) downloadBlob(id).then(viewBlob).catch(function(e){waConfirm('View failed: '+e.message,function(){});}); else if(imgEl && imgEl.src) viewBlob(new Blob([],{type:'image/png'}), imgEl.src); else downloadBlob(id).then(viewBlob).catch(function (e) { var cap=null; if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
       addBtn(host, 'Download', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image/.test(c.blob.type);}).pop(); if(cap) saveBlob(cap.blob); else waConfirm('Download failed: ' + e.message, function(){}); }); });
     });
+    document.querySelectorAll('[data-id]').forEach(function(host){ if((host.getAttribute('data-id')||'').indexOf('true_')===0) return; var t=host.textContent||''; if(!/This message was deleted/i.test(t)) return; host.dataset.wasLeft=host.getBoundingClientRect().width+'px'; addBtn(host,'History','Show prior message',function(){ openPanel(); }); });
     // View-once placeholders: explain, never bypass
     document.querySelectorAll('[data-testid*="view-once"], [data-testid*="view_once"]').forEach(function (el) {
       var host = el.parentElement; if (!host) return;
