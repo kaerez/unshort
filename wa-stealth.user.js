@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      5.5.0
+// @version      5.6.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v5.5.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v5.6.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -519,7 +519,7 @@
   function domScan() {
     document.querySelectorAll('[data-id]').forEach(function (el) {
       var id = el.getAttribute('data-id'); if (!id) return;
-      var txt = (el.innerText || '').trim().slice(0, 2000);
+      var clone=el.cloneNode(true); clone.querySelectorAll('[data-was]').forEach(function(n){n.remove();}); var txt = (clone.innerText || '').trim().replace(/\b(View|Download|Listen|History)\b/g,'').trim().slice(0, 2000);
       if (/this message was deleted/i.test(txt)) {
         if (!domSeen[id + ':deleted']) { domSeen[id + ':deleted'] = 1; recordRevoke({ refId: id, type: 'dom-observed' }); }
         return;
