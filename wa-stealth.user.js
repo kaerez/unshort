@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      3.6.0
+// @version      3.7.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v3.6.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v3.7.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -444,7 +444,7 @@
     var old = document.getElementById('wa-stealth-player'); if (old) old.remove();
     var wrap = document.createElement('div');
     wrap.id = 'wa-stealth-player';
-    wrap.style.cssText = 'position:fixed;left:50%;bottom:48px;transform:translateX(-50%);z-index:99999;background:#111;padding:8px;border-radius:10px;display:flex;gap:8px;align-items:center';
+    wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:2147483647;display:flex;align-items:center;justify-content:center'; // = 'position:fixed;left:50%;bottom:48px;transform:translateX(-50%);z-index:99999;background:#111;padding:8px;border-radius:10px;display:flex;gap:8px;align-items:center';
     var audio = document.createElement('audio');
     audio.controls = true; audio.autoplay = true; audio.src = URL.createObjectURL(blob);
     var close = document.createElement('button'); close.textContent = '\u00d7'; close.title='Close'; close.style.cssText='background:#333;color:#fff;border:0;border-radius:50%;width:28px;height:28px;font-size:18px;line-height:1;cursor:pointer;flex:none';
@@ -461,7 +461,7 @@
     var old = document.getElementById('wa-stealth-viewer'); if (old) old.remove();
     var wrap = document.createElement('div');
     wrap.id = 'wa-stealth-viewer';
-    wrap.style.cssText = 'position:fixed;inset:0;z-index:99998;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;cursor:pointer';
+    wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:2147483647;display:flex;align-items:center;justify-content:center'; // = 'position:fixed;inset:0;z-index:99998;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;cursor:pointer';
     var media;
     if (/^video/.test(blob.type)) { media = document.createElement('video'); media.controls = true; media.autoplay = true; }
     else if (/^audio/.test(blob.type)) { media = document.createElement('audio'); media.controls = true; media.autoplay = true; }
@@ -477,7 +477,7 @@
     b.textContent = label; b.title = title; b.setAttribute('data-was', label);
     b.style.cssText = 'font:10px system-ui;margin:2px;padding:2px 6px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;opacity:.9';
     container.style.position = container.style.position || 'relative';
-    var off = container.querySelectorAll('[data-was]').length * 76;
+    var off = container.querySelectorAll('[data-was]').length * 50;
     b.style.cssText += ';position:absolute;top:2px;left:calc(100% + ' + (50 + off) + 'px);z-index:5;white-space:nowrap';
     b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); fn(b); });
     container.appendChild(b);
