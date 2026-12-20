@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      6.1.0
+// @version      6.2.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v6.1.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v6.2.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -351,7 +351,7 @@
         var isGroup = /@g\.us/.test(m.chatId || '');
         if (chatType === 'group' && !isGroup) return false;
         if (chatType === 'direct' && isGroup) return false;
-        if (!type && !m.deletedAt && !m.editedAt && !(m.versions && m.versions.length > 1)) return false;
+        if (String(m.id).indexOf('media:')===0) return true; if (!type && !m.deletedAt && !m.editedAt && !(m.versions && m.versions.length > 1)) return false;
         var d = new Date(m.deletedAt || m.editedAt || m.ts).toISOString().slice(0, 10);
         if (from && d < from) return false;
         if (to && d > to) return false;
@@ -379,7 +379,7 @@
             (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
             (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
             '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>';
-          (m.versions || []).forEach(function (v) { html += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(v.text) + '</div>'; });
+          (m.versions || []).forEach(function (v) { var vt=String(v.text||''); if(vt.length>300) vt=vt.slice(0,300)+'...'; html += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(vt) + '</div>'; }); if(String(m.text||'').indexOf('data:')===0) html += '<div>media captured</div>';
           html += '</div>';
         });
         var el = panelEl && panelEl.querySelector('#was-list');
@@ -398,7 +398,7 @@
           el.querySelectorAll('[data-media]').forEach(function (btn) {
             btn.onclick = function () {
               var m = msgs[Number(btn.getAttribute('data-media'))]; if (!m) return;
-              downloadBlob(m.id, m.chatId).then(function (b) {
+              if(String(m.text||'').indexOf('data:')===0){ fetch(m.text).then(function(r){return r.blob();}).then(function(b){ if(/^audio/.test(b.type)) playBlob(b); else viewBlob(b); }); return; } downloadBlob(m.id, m.chatId).then(function (b) {
                 if (/^audio/.test(b.type)) playBlob(b); else viewBlob(b);
               }).catch(function (e) { waConfirm('Media unavailable (deleted or not downloaded): ' + e.message, function(){}); });
             };
