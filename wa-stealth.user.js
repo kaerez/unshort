@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.5.0
+// @version      2.6.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -302,12 +302,14 @@
     });
     panelEl.querySelector('#was-export').onclick = function () { exportFiltered(); };
     panelEl.querySelector('#was-del-filtered').onclick = function () {
-      if (!confirm('Delete filtered history entries?')) return;
+      waConfirm('Delete filtered history entries?', function(){
       Promise.all((window.__wasFiltered || []).map(function (m) { return idb.del(m.id); })).then(renderHistory);
+      });
     };
     panelEl.querySelector('#was-clear').onclick = function () {
-      if (!confirm('Delete ALL stealth history?')) return;
+      waConfirm('Delete ALL stealth history?', function(){
       idb.clear().then(renderHistory);
+      });
     };
     var file = panelEl.querySelector('#was-file');
     panelEl.querySelector('#was-import').onclick = function () { file.click(); };
@@ -319,6 +321,17 @@
     var data = { app: 'wa-stealth', version: 3, exportedAt: nowISO(), messages: window.__wasFiltered || [] };
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     blob.name = 'wa-stealth-history-filtered-' + Date.now() + '.json'; saveBlob(blob);
+  }
+
+  function waConfirm(msg, cb) {
+    var old=document.getElementById('wa-stealth-confirm'); if(old) old.remove();
+    var d=document.createElement('div'); d.id='wa-stealth-confirm';
+    d.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:2147483647;display:flex;align-items:center;justify-content:center';
+    d.innerHTML='<div style="background:#1f2c34;color:#e9edef;padding:20px;border-radius:12px;max-width:320px;font:14px sans-serif"><div style="margin-bottom:16px">'+msg+'</div><button id="was-ok" style="background:#f15c6d;color:#fff;border:0;padding:8px 16px;border-radius:8px;margin-right:8px;cursor:pointer">Delete</button><button id="was-cancel" style="background:#2a3942;color:#e9edef;border:0;padding:8px 16px;border-radius:8px;cursor:pointer">Cancel</button></div>';
+    document.body.appendChild(d);
+    d.querySelector('#was-ok').onclick=function(){d.remove();cb();};
+    d.querySelector('#was-cancel').onclick=function(){d.remove();};
+    d.onclick=function(e){if(e.target===d)d.remove();};
   }
   function renderHistory() {
     if (!panelEl) return;
@@ -391,7 +404,7 @@
             };
           });
           el.querySelectorAll('[data-del]').forEach(function (btn) {
-            btn.onclick = function () { var m = msgs[Number(btn.getAttribute('data-del'))]; if (m && confirm('Delete this entry?')) idb.del(m.id).then(renderHistory); };
+            btn.onclick = function () { var m = msgs[Number(btn.getAttribute('data-del'))]; if (m) waConfirm('Delete this entry?', function(){ idb.del(m.id).then(renderHistory); }); };
           });
         }
       });
