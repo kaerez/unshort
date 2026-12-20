@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      2.8.0
+// @version      2.9.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v2.8.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v2.9.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -476,7 +476,9 @@
     var b = document.createElement('button');
     b.textContent = label; b.title = title; b.setAttribute('data-was', label);
     b.style.cssText = 'font:10px system-ui;margin:2px;padding:2px 6px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;opacity:.9';
-    if (label === 'Stealth') { container.style.position = container.style.position || 'relative'; b.style.cssText += ';position:absolute;top:2px;right:2px;z-index:5'; }
+    container.style.position = container.style.position || 'relative';
+    var off = container.querySelectorAll('[data-was]').length * 64;
+    b.style.cssText += ';position:absolute;top:2px;right:' + (2 + off) + 'px;z-index:5';
     b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); fn(b); });
     container.appendChild(b);
   }
