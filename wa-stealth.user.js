@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      4.1.0
+// @version      4.2.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.1.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.2.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -488,14 +488,14 @@
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       var bubble = host.querySelector('div') || host;
-      addBtn(bubble, 'Stealth', 'Download and play here, no played receipt', function () { downloadBlob(id).then(playBlob).catch(function (e) { log('rich_response, using captured audio'); var pb = host.querySelector('button[aria-label*="Play" i], button[aria-label*="play" i], [data-testid*="play" i]'); var cap=capturedBlobs[capturedBlobs.length-1]; if (cap && cap.blob) { log('playing captured blob', cap.blob.type, cap.blob.size); playBlob(cap.blob); } else if (pb) { pb.click(); log('native play clicked, markPlayed hook active'); } else waConfirm('Stealth play failed: ' + e.message, function(){}); }); });
+      addBtn(bubble, 'Stealth', 'Download and play here, no played receipt', function () { var capA=capturedBlobs.filter(function(c){return /audio|ogg|opus|mpeg/.test(c.blob.type);}).pop(); if(capA) playBlob(capA.blob); else downloadBlob(id).then(playBlob).catch(function (e) { log('rich_response, using captured audio'); var pb = host.querySelector('button[aria-label*="Play" i], button[aria-label*="play" i], [data-testid*="play" i]'); var cap=capturedBlobs.filter(function(c){return /audio|ogg|opus|mpeg/.test(c.blob.type);}).pop(); if (cap && cap.blob) { log('playing captured blob', cap.blob.type, cap.blob.size); playBlob(cap.blob); } else if (pb) { pb.click(); log('native play clicked, markPlayed hook active'); } else waConfirm('Stealth play failed: ' + e.message, function(){}); }); });
     });
     // Media thumbnails
     document.querySelectorAll('img[src^="blob:"], video').forEach(function (el) {
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       if (host.querySelector('[data-testid*="audio"], [data-testid*="ptt"], [data-testid*="voice"]')) return;
-      host.dataset.wasLeft = (el.getBoundingClientRect().right - host.getBoundingClientRect().left) + 'px'; addBtn(host, 'View', 'Download-first viewer, no open/read mark', function () { var imgEl=(el.tagName==='IMG'?el:host.querySelector('img')); if(imgEl && imgEl.src) viewBlob(new Blob([],{type:'image/png'}), imgEl.src); else downloadBlob(id).then(viewBlob).catch(function (e) { var cap=null; if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
+      host.dataset.wasLeft = (el.getBoundingClientRect().right - host.getBoundingClientRect().left) + 'px'; addBtn(host, 'View', 'Download-first viewer, no open/read mark', function () { var imgEl=(el.tagName==='IMG'?el:host.querySelector('img')); if(/\.pdf/i.test(host.textContent||'')) downloadBlob(id).then(viewBlob).catch(function(e){waConfirm('View failed: '+e.message,function(){});}); else if(imgEl && imgEl.src) viewBlob(new Blob([],{type:'image/png'}), imgEl.src); else downloadBlob(id).then(viewBlob).catch(function (e) { var cap=null; if(cap) viewBlob(cap.blob); else waConfirm('View failed: ' + e.message + ' - open native once to cache, or single attachment test', function(){}); }); });
       addBtn(host, 'Download', 'Download without opening', function () { downloadBlob(id).then(saveBlob).catch(function (e) { var cap=capturedBlobs.filter(function(c){return /image/.test(c.blob.type);}).pop(); if(cap) saveBlob(cap.blob); else waConfirm('Download failed: ' + e.message, function(){}); }); });
     });
     // View-once placeholders: explain, never bypass
