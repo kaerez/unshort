@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      4.7.0
+// @version      4.8.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.7.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.8.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
