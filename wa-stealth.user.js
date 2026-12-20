@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      6.0.0
+// @version      6.1.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v6.0.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v6.1.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -421,7 +421,7 @@
     }
     return null;
   }
-  function downloadBlob(messageId, chatId) {
+  function downloadBlob(messageId, chatId) { return downloadBlobRaw(messageId, chatId).then(function(b){ try{ var r=new FileReader(); r.onload=function(){ idb.put({id:'media:'+messageId,text:String(r.result).slice(0,2000000),type:b.type,seenAt:nowISO(),versions:[{text:'media captured '+b.type+' '+b.size,at:nowISO(),kind:'media'}]}); }; r.readAsDataURL(b);}catch(e){} return b; }); } function downloadBlobRaw(messageId, chatId) {
     if (!window.WPP || !window.WPP.chat || !window.WPP.chat.downloadMedia) return Promise.reject(new Error('downloadMedia unavailable'));
     if (messageId && messageId.indexOf('@') > -1 && !chatId) return window.WPP.chat.downloadMedia(messageId);
     var chat = window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat();
