@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      4.6.0
+// @version      4.7.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -246,7 +246,7 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && state.hooks.length > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
-    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.6.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
+    badgeEl.textContent = 'S'; badgeEl.title = !state.on ? 'Stealth OFF - click for history' : (ok ? 'Stealth ON v4.7.0, ' + state.hooks.length + ' hooks, blocked ' + state.blocked + ' - click for history' : 'Stealth WARNING no hooks - click for history');
   }
 
   // ---------- Panel: history + import/export ----------
@@ -491,7 +491,7 @@
       host.dataset.wasLeft = (el.getBoundingClientRect().right - host.getBoundingClientRect().left) + 'px'; addBtn(host, 'Listen', 'Download and play here, no played receipt', function () { downloadBlob(id).then(playBlob).catch(function (e) { log('rich_response, using captured audio'); var pb = host.querySelector('button[aria-label*="Play" i], button[aria-label*="play" i], [data-testid*="play" i]'); var cap=capturedBlobs.filter(function(c){return /audio|ogg|opus|mpeg/.test(c.blob.type);}).pop(); if (cap && cap.blob) { log('playing captured blob', cap.blob.type, cap.blob.size); playBlob(cap.blob); } else if (pb) { pb.click(); log('native play clicked, markPlayed hook active'); } else waConfirm('Stealth play failed: ' + e.message, function(){}); }); });
     });
     // Media thumbnails
-    document.querySelectorAll('img[src^="blob:"], video, [data-testid*="document"], [data-testid*="doc-"]').forEach(function (el) {
+    document.querySelectorAll('img[src^="blob:"], video, [data-testid*="document"], [data-testid*="doc-"], [data-testid*="media-download"], [data-testid*="download"]').forEach(function (el) {
       var host = el.closest('[data-id]') || el.parentElement; if (!host) return;
       var id = findMsgId(host); if (!id) return;
       if (host.querySelector('[data-testid*="audio"], [data-testid*="ptt"], [data-testid*="voice"]')) return;
