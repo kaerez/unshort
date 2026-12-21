@@ -11,27 +11,75 @@
 // @run-at       document-start
 // @grant        none
 // @require      https://raw.githubusercontent.com/kaerez/unshort/main/wppconnect-wa.js
-// @license      AGPL-3.0-or-later OR a proprietary Commercial License
+// @license      Custom Source-Available & Commercial Dual License (see license notice below)
 // @copyright    2026, Erez Kalman
 // ==/UserScript==
 
 /*
  * WAS - WhatsApp Stealth
  * Copyright (c) 2026 Erez Kalman. All Rights Reserved.
- * SPDX-License-Identifier: AGPL-3.0-or-later OR SEE LICENSE IN README.md
+ * SPDX-License-Identifier: LicenseRef-KSEC-Source-Available OR LicenseRef-KSEC-Commercial
  *
- * Dual-licensed under the GNU Affero General Public License v3.0 or later
- * (AGPL-3.0-or-later) OR a proprietary Commercial License.
- * See https://github.com for commercial terms
- * and Contributor License Agreement (CLA) requirements.
+ * SOURCE-AVAILABLE & COMMERCIAL DUAL LICENSE
+ * This software is source-available (not open-source) and is licensed under:
+ *   (A) The Personal & Private Non-Commercial License (terms below), OR
+ *   (B) A separate proprietary Commercial License issued exclusively by Erez Kalman.
+ *
+ * 1. Personal & Private Non-Commercial Use Only + Zero-Barrier Copyleft (Option A):
+ *    - You may use, copy, modify, fork, or share this software—or any derivative,
+ *      rework, port, or standalone version (including versions where third-party
+ *      dependencies are removed or replaced)—SOLELY for your own personal,
+ *      private, non-commercial use, and ONLY if ALL of the following conditions
+ *      are strictly met:
+ *      (a) Strictly Personal & Private Non-Commercial: Any business, corporate,
+ *          organizational, government, institutional, or commercial use—whether
+ *          internal, client-facing, or revenue-generating—is strictly prohibited
+ *          without a separate Commercial License from Erez Kalman.
+ *      (b) Complete Source Exposure: If you share, publish, fork, or host any
+ *          modified or unmodified version, the full source code—including all
+ *          modifications, enhancements, wrappers, and integrations—must be
+ *          published online in a public, unauthenticated repository with a
+ *          prominent, direct link visible to all users.
+ *      (c) No Network or SaaS Loopholes: Operating, hosting, or exposing this
+ *          software or its functionality over a network—including as SaaS, a web
+ *          service, API, proxy, cloud automation, hosted bot, or browser extension—
+ *          for anyone other than your sole private self triggers full source-disclosure
+ *          and zero-barrier access obligations (and requires a Commercial License
+ *          for any non-personal/commercial purpose).
+ *      (d) No Access Barriers: Any shared or hosted source code or instance must
+ *          be 100% free of charge and accessible without login, account
+ *          registration, email capture, paywall, API key gating, or any other
+ *          access restriction.
+ *      (e) Sticky License & Sole Licensor: Every copy, fork, rework, and derivative
+ *          work must retain this exact license and copyright notice intact. Only
+ *          Erez Kalman is authorized to grant commercial or proprietary licenses.
+ *
+ * 2. Cascading Contributor License Agreement (CLA) — Inbound & Downstream:
+ *    - A mandatory CLA applies to all contributions, forks, modifications, and
+ *      derivative works at every level.
+ *    - By submitting a contribution OR creating, hosting, or distributing any
+ *      fork, rework, or derivative work of this software, you irrevocably assign
+ *      and grant to Erez Kalman a perpetual, worldwide, royalty-free, exclusive
+ *      commercial right and sublicensable license to use, modify, distribute,
+ *      and re-license your changes under any license, including proprietary
+ *      Commercial Licenses.
+ *    - Mandatory Downstream Propagation: If you maintain or host a fork or
+ *      derivative repository, you MUST prominently post this exact CLA requirement
+ *      in your repository and enforce that all downstream contributors to your
+ *      fork are bound by these exact same CLA terms—granting the identical
+ *      irrevocable commercial and re-licensing rights directly to Erez Kalman—
+ *      prior to accepting or merging any third-party changes.
  *
  * ---------------------------------------------------------------------------
  * Third-Party Notices:
  * This script loads wppconnect-team/wa-js (v4.8.6), licensed under the
- * Apache License, Version 2.0 (http://apache.org).
+ * Apache License, Version 2.0 (https://apache.org).
  * Copyright (c) WPPConnect Team.
+ * (Removing or replacing this third-party library does not alter, limit, or
+ * waive the source-available, copyright, or CLA terms governing this software.)
  * ---------------------------------------------------------------------------
  */
+
 
 (function () {
   'use strict';
