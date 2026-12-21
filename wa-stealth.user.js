@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.8.3
+// @version      6.8.5
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.8.3';
+  var VERSION = '6.8.5';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -1153,7 +1153,13 @@
   function downloadBlobRaw(messageId, chatId) {
     if (!window.WPP || !window.WPP.chat || !window.WPP.chat.downloadMedia) return Promise.reject(new Error('downloadMedia unavailable'));
     if (!isSerializedId(messageId)) { var f = fullId(messageId); if (f) messageId = f; }
-    if (isSerializedId(messageId)) return window.WPP.chat.downloadMedia(messageId);
+    if (isSerializedId(messageId)) {
+      return Promise.resolve().then(function () { return window.WPP.chat.downloadMedia(messageId); }).catch(function (e) {
+        // Message not loaded in memory: try to load it, then retry once. If it can't be loaded, keep the original error.
+        if (window.WPP.chat.getMessageById) return Promise.resolve(window.WPP.chat.getMessageById(messageId)).catch(function () { return null; }).then(function (m) { if (!m) throw e; return window.WPP.chat.downloadMedia(messageId); });
+        throw e;
+      });
+    }
     var chat = window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat();
     var jid = chatId || (chat && serialize(chat.id));
     if (!jid) return Promise.reject(new Error('no active chat'));
@@ -1163,14 +1169,18 @@
       return window.WPP.chat.downloadMedia(serialize(hit.id));
     });
   }
-  // Turn wa-js's blunt "Media not found" into a clear reason when the media simply expired on WhatsApp's servers.
+  // Turn wa-js's blunt errors into clear reasons: expired on the server, or the message not loaded in WhatsApp.
   function mediaErr(messageId, e) {
+    var msg = String(e && e.message || e);
     try {
       var id = fullId(messageId) || messageId;
       var m = msgModel(id) || (window.WPP && window.WPP.whatsapp && window.WPP.whatsapp.MsgStore && window.WPP.whatsapp.MsgStore.get && window.WPP.whatsapp.MsgStore.get(id));
       var st = m && m.mediaData && m.mediaData.mediaStage;
-      if (st && /ERROR|MISSING|EXPIRED/i.test(st) || /media not found|not found/i.test(String(e && e.message || e)))
+      if (st && /ERROR|MISSING|EXPIRED/i.test(st) || /media not found|not found/i.test(msg))
         return new Error('This media has expired on WhatsApp\u2019s servers and can no longer be downloaded. Only the original sender\u2019s phone may still have it.');
+      // Chat/message not loaded in memory: downloadMedia can't decrypt it. Already-saved copies still open from history.
+      if (!m || /reading ['"]?msgs|cannot read propert|undefined \(reading/i.test(msg))
+        return new Error('This message isn\u2019t loaded in WhatsApp right now, so it can\u2019t be fetched. Open its chat and scroll to the message, then try again. (Anything already saved still opens from WAS history.)');
     } catch (_) {}
     return e instanceof Error ? e : new Error(String(e));
   }
@@ -1294,11 +1304,18 @@
     });
   }
   function viewProfilePic(jid) { return profilePicBlob(jid).then(viewBlob).catch(function (e) { toast('Profile photo: ' + e.message); }); }
-  // The media element currently shown in WhatsApp's native status viewer (largest visible blob:/data: image or video).
+  // The media element currently shown in WhatsApp's native status viewer. The viewer stacks a tiny blurred data:
+  // placeholder under the real blob: image, so prefer blob: over data:, then the highest ACTUAL resolution.
   function currentStatusMedia() {
-    var c = [].map.call(document.querySelectorAll('video[src^="blob:"], img[src^="blob:"], img[src^="data:"]'), function (e) { return { el: e, r: e.getBoundingClientRect() }; })
-      .filter(function (x) { return x.r.width > 150 && x.r.height > 150; })
-      .sort(function (a, b) { return (b.r.width * b.r.height) - (a.r.width * a.r.height); });
+    var c = [].map.call(document.querySelectorAll('video[src^="blob:"], img[src^="blob:"], img[src^="data:"]'), function (e) {
+      var r = e.getBoundingClientRect(), nw = e.naturalWidth || e.videoWidth || 0, nh = e.naturalHeight || e.videoHeight || 0;
+      return { el: e, disp: r.width * r.height, nat: nw * nh, blob: e.src.indexOf('blob:') === 0, vis: r.width > 150 && r.height > 150 };
+    }).filter(function (x) { return x.vis; });
+    c.sort(function (a, b) {
+      if (a.blob !== b.blob) return a.blob ? -1 : 1;     // real media is a blob: URL; data: is the blur placeholder
+      if (b.nat !== a.nat) return b.nat - a.nat;         // highest real pixel resolution
+      return b.disp - a.disp;
+    });
     return c[0] && c[0].el;
   }
   function downloadCurrentStatus() {
