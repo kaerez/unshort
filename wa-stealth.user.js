@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
-// @namespace    https://github.com/kaerez/unshort/
-// @supportURL   https://github.com/kaerez/unshort/
-// @version      6.8.6
+// @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
+// @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
+// @version      6.8.8
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -83,7 +83,61 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.8.6';
+  var VERSION = '6.8.8';
+  // ---------- Single instance + loader protection ----------
+  // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
+  // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
+  // has set __d copies `undefined` from the first copy's accessor, and WhatsApp's own bundles then fail with
+  // "__d is not a function" (WhatsApp breaks, every hook fails). The copy that runs first fixes this below, without
+  // touching wa-js: once WhatsApp has set __d/require, the accessors become plain data properties, so any later wa-js
+  // copies the real function. It also pins window.WPP so a later wa-js cannot swap it. Duplicate bodies stop here.
+  var prior = window.__wasInstance || (window.waStealth && { version: window.waStealth.version || '?', legacy: true });
+  if (prior) {
+    if (!prior.legacy) {
+      prior.duplicates = (prior.duplicates || 0) + 1;
+      prior.duplicateVersions = (prior.duplicateVersions || []).concat([VERSION]);
+    }
+    var dupMsg = 'WAS: a second copy of this userscript is installed (running v' + prior.version + ', duplicate v' + VERSION +
+      '). Disable or delete one in Tampermonkey.' + (prior.legacy
+        ? ' The running copy is older than 6.8.8 and cannot protect WhatsApp\u2019s module loader, so WhatsApp Web may break ("__d is not a function") until the extra copy is removed.'
+        : ' WAS kept WhatsApp\u2019s module loader intact, but two copies of wa-js are still loaded.');
+    try { console.error('[wa-stealth] ' + dupMsg); } catch (e) {}
+    if (typeof prior.onDuplicate === 'function') { try { prior.onDuplicate(dupMsg); } catch (e) {} }
+    else if (prior.legacy) { var showDup = function () { if (!document.body) return setTimeout(showDup, 500); try { alert(dupMsg); } catch (e) {} }; setTimeout(showDup, 3000); }
+    return;
+  }
+  var instance = { version: VERSION, at: Date.now(), duplicates: 0, duplicateVersions: [], ignoredWPP: 0, loader: {}, onDuplicate: null };
+  try { Object.defineProperty(window, '__wasInstance', { value: instance, writable: false, configurable: false }); } catch (e) { window.__wasInstance = instance; }
+  (function protectLoader() {
+    function toData(key, v) { try { Object.defineProperty(window, key, { value: v, writable: true, configurable: true, enumerable: true }); instance.loader[key] = 'data'; return true; } catch (e) { return false; } }
+    function guard(key) {
+      var d; try { d = Object.getOwnPropertyDescriptor(window, key); } catch (e) { return; }
+      if (!d) { instance.loader[key] = 'absent'; return; }
+      if (!d.get && !d.set) { instance.loader[key] = 'data'; return; }
+      if (d.configurable === false) { instance.loader[key] = 'locked'; return; }
+      var cur; try { cur = d.get ? d.get.call(window) : undefined; } catch (e) {}
+      if (cur != null) { toData(key, cur); return; }           // already set by WhatsApp: freeze it as a value
+      if (d.get && d.get.__wasGuard) return;                   // our wrapper is in place, still waiting for WhatsApp
+      var get = d.get, set = d.set;
+      var g = function () { return get ? get.call(window) : undefined; };
+      g.__wasGuard = true;
+      try {
+        Object.defineProperty(window, key, { configurable: true, enumerable: true, get: g,
+          set: function (v) { if (set) { try { set.call(window, v); } catch (e) {} } toData(key, v); } }); // wa-js's setter still fires first
+        instance.loader[key] = 'trapped';
+      } catch (e) {}
+    }
+    function pass() { guard('__d'); guard('require'); }
+    pass();
+    var t0 = Date.now(), iv = setInterval(function () { pass(); if (Date.now() - t0 > 60000 || (instance.loader.__d === 'data' && instance.loader.require === 'data')) clearInterval(iv); }, 200);
+    var first = window.WPP;
+    if (first) {
+      try {
+        Object.defineProperty(window, 'WPP', { configurable: true, enumerable: true, get: function () { return first; },
+          set: function (v) { if (v && v !== first) instance.ignoredWPP++; } });
+      } catch (e) {}
+    }
+  })();
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -575,8 +629,10 @@
     Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return state.on; } });
     var origHasFocus = document.hasFocus.bind(document);
     document.hasFocus = function () { return state.on ? false : origHasFocus(); };
+    // Only swallow page-level events. focus/blur on inputs also travel through window in the capture phase;
+    // stopping those would break focus handling in WhatsApp's composer and in our own panels.
     ['visibilitychange', 'focus', 'blur'].forEach(function (e) {
-      window.addEventListener(e, function (ev) { if (state.on) ev.stopImmediatePropagation(); }, true);
+      window.addEventListener(e, function (ev) { if (state.on && (ev.target === window || ev.target === document)) ev.stopImmediatePropagation(); }, true);
     });
   } catch (e) { logE('visibility spoof failed', e); }
 
@@ -584,35 +640,47 @@
   // 'sendReceipt' is intentionally NOT hooked: in WhatsApp it is the generic sender that also sends delivery receipts.
   var HOOK_NAMES = ['sendSeen', 'markSeen', 'markChatRead', 'markIsRead', 'markMessageAsRead', 'sendPlayedReceipt', 'markPlayed'];
   // WhatsApp's own internal modules (not wa-js's wrappers) that send read / seen / played / status-view receipts.
-  // Each is identified by a sibling export so an unrelated module that happens to share a name is never touched.
+  // Each is identified by sibling exports so an unrelated module that happens to share a name is never touched.
+  // The tests mirror the conditions wa-js 4.x itself uses to locate these modules (markUnread+sendSeen,
+  // markChatRead+markStatusRead+sendAddOnReadReceipts, markPlayed+canMarkPlayed); older marker names are kept as fallbacks.
+  // wa-js resolves its own exports by reading these module properties live, so hooking here also covers WPP.chat.markIsRead etc.
+  function isFn(m, k) { try { return typeof m[k] === 'function'; } catch (e) { return false; } }
+  function hasKey(m, k) { try { return k in m; } catch (e) { return false; } }
   var WA_TARGETS = [
-    { marker: 'prepareChatReadReceiptOrigins', fns: ['markChatRead', 'markEditedMsgsRead', 'markStatusRead', 'sendAddOnReadReceipts'] },
-    { marker: 'markUnseen', fns: ['sendSeen', 'sendSeenDebounced', 'markSeen'] },
-    { marker: 'canMarkPlayed', fns: ['markPlayed'] }
+    { id: 'chatRead', test: function (m) { return isFn(m, 'markChatRead') && (isFn(m, 'markStatusRead') || isFn(m, 'sendAddOnReadReceipts') || hasKey(m, 'prepareChatReadReceiptOrigins')); },
+      fns: ['markChatRead', 'markEditedMsgsRead', 'markStatusRead', 'sendAddOnReadReceipts'] },
+    { id: 'seen', test: function (m) { return isFn(m, 'sendSeen') && (isFn(m, 'markUnread') || hasKey(m, 'markUnseen')); },
+      fns: ['sendSeen', 'sendSeenDebounced', 'markSeen'] },
+    { id: 'played', test: function (m) { return isFn(m, 'markPlayed') && hasKey(m, 'canMarkPlayed'); },
+      fns: ['markPlayed'] }
   ];
-  var waScanned = false;
+  var waScanned = false, waScanCount = 0, WA_SCAN_MAX = 10;
+  function waTargetsMissing() { return WA_TARGETS.some(function (t) { return !state.waMarkers[t.id]; }); }
   function hookWhatsAppModules() {
     var L = window.WPP && window.WPP.loader, req = L && L.moduleRequire;
     if (!req || !req.m) return;
-    var found = 0;
-    WA_TARGETS.forEach(function (t) { state.waMarkers[t.marker] = 0; });
+    waScanCount++;
+    WA_TARGETS.forEach(function (t) { state.waMarkers[t.id] = 0; });
     Object.keys(req.m).forEach(function (id) {
       var m; try { m = req(id); } catch (e) { return; }
-      if (!m || typeof m !== 'object') return;
+      if (!m || (typeof m !== 'object' && typeof m !== 'function')) return;
       WA_TARGETS.forEach(function (t) {
-        var has; try { has = Object.prototype.hasOwnProperty.call(m, t.marker); } catch (e) { return; }
-        if (!has) return;
-        found++; state.waMarkers[t.marker]++;
-        t.fns.forEach(function (n) { hookFn(m, n, 'WA.' + t.marker); });
+        if (!t.test(m)) return;
+        state.waMarkers[t.id]++;
+        t.fns.forEach(function (n) { hookFn(m, n, 'WA.' + t.id); });
       });
     });
     waScanned = true;
-    if (found < WA_TARGETS.length) logW('WARNING: only ' + found + '/' + WA_TARGETS.length + ' internal WhatsApp receipt modules found', state.waMarkers);
+    var hit = WA_TARGETS.filter(function (t) { return state.waMarkers[t.id] > 0; }).length;
+    if (hit < WA_TARGETS.length) logW('WARNING: only ' + hit + '/' + WA_TARGETS.length + ' internal WhatsApp receipt modules found (scan ' + waScanCount + '/' + WA_SCAN_MAX + ')', state.waMarkers);
   }
   function waHookCount() { return state.hooks.filter(function (h) { return h.indexOf('WA.') === 0; }).length; }
   function hookFn(obj, name, path) {
     try {
-      if (!obj || typeof obj[name] !== 'function' || obj[name].__waStealth) return;
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
+      // `in` first: reading an absent name on a wa-js namespace runs its lazy module search (and logs "not found").
+      if (!(name in obj)) return;
+      if (typeof obj[name] !== 'function' || obj[name].__waStealth) return;
       var orig = obj[name];
       var wrapped = function () {
         if (state.on) { state.blocked++; log('blocked', path + '.' + name); return Promise.resolve({ unreadCount: 0, wid: arguments[0] }); }
@@ -636,36 +704,37 @@
       log('history events bound: chat.new_message, chat.msg_edited, chat.msg_revoke');
     } catch (e) { logE('event bind failed', e); eventsBound = false; }
   }
+  var lastHookSig = '', warnedUnhooked = false;
   function installHooks() {
     if (!window.WPP) return;
     bindEvents();
     var full = !!(window.WPP.isFullReady || window.WPP.isReady);
     if (full) state.wppReady = true;
     HOOK_NAMES.forEach(function (n) { hookFn(window.WPP.chat, n, 'WPP.chat'); });
-    try {
-      var wa = window.WPP.whatsapp || {};
-      Object.keys(wa).forEach(function (mod) {
-        var m; try { m = wa[mod]; } catch (e) { return; }
-        if (m && (typeof m === 'object' || typeof m === 'function')) HOOK_NAMES.forEach(function (n) { hookFn(m, n, 'WPP.whatsapp.' + mod); });
-      });
-    } catch (e) { logE('scan failed', e); }
+    // WPP.whatsapp (including .functions) is deliberately NOT touched: every key is a wa-js lazy getter that runs a full
+    // module search when read and logs "Module X was not found" when this WhatsApp build lacks it. wa-js reads the
+    // internal module properties live, so the WA.* hooks below already cover WPP's own receipt calls.
     try { var stat = window.WPP.status; if (stat) ['sendReadStatus', 'sendReadStatusMsgs', 'markStatusRead'].forEach(function (n) { hookFn(stat, n, 'WPP.status'); }); } catch (e) {}
-    if (full && (!waScanned || !waHookCount())) { try { hookWhatsAppModules(); } catch (e) { logE('internal hook scan failed', e); } }
+    // Rescan internal modules while any target is missing (WhatsApp can load bundles late), with a cap: each scan initialises every WA module.
+    if (full && (!waScanned || (waTargetsMissing() && waScanCount < WA_SCAN_MAX))) { try { hookWhatsAppModules(); } catch (e) { logE('internal hook scan failed', e); } }
     updateBadge();
-    if (waHookCount()) log('hooks active:', state.hooks.join(', '));
-    else if (full) logW('WARNING: WhatsApp receipt functions not hooked. Stealth NOT reliable.');
+    var sig = state.hooks.join(',');
+    if (waHookCount()) { if (sig !== lastHookSig) log('hooks active:', state.hooks.join(', ')); warnedUnhooked = false; }
+    else if (full && !warnedUnhooked) { logW('WARNING: WhatsApp receipt functions not hooked. Stealth NOT reliable.'); warnedUnhooked = true; }
+    lastHookSig = sig;
     if (full) { runAutoSnippets(); maintenance(); }
   }
+  function retryHooksIfNeeded() { if (!waHookCount() || (waTargetsMissing() && waScanCount < WA_SCAN_MAX)) installHooks(); }
   function waitForWPP(tries) {
     tries = tries || 0;
     if (window.WPP && window.WPP.loader && typeof window.WPP.loader.onFullReady === 'function') {
       bindEvents();
       window.WPP.loader.onFullReady(installHooks);
       setTimeout(installHooks, 20000);
-      setInterval(function () { if (!waHookCount()) installHooks(); }, 60000);
+      setInterval(retryHooksIfNeeded, 60000);
     } else if (window.WPP && (window.WPP.isReady || window.WPP.chat)) {
       installHooks(); setTimeout(installHooks, 5000); setTimeout(installHooks, 20000);
-      setInterval(function () { if (!waHookCount()) installHooks(); }, 60000);
+      setInterval(retryHooksIfNeeded, 60000);
     } else if (tries < 60) setTimeout(function () { waitForWPP(tries + 1); }, 1000);
     else { logE('WARNING: WA-JS never loaded'); updateBadge(); }
   }
@@ -826,12 +895,12 @@
     badgeEl.style.display = 'flex';
     var ok = state.on && waHookCount() > 0;
     // Emoji face on a status-coloured ring: green = stealth active, red = receipts not hooked, grey = stealth off.
-    var ring = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
+    var ring = !state.on ? '#666' : (ok && !instance.duplicates ? '#128c4a' : '#c62828');
     badgeEl.style.background = '#111b21';
     badgeEl.style.border = '2px solid ' + ring;
     badgeEl.style.fontSize = '20px';
     badgeEl.textContent = '\uD83D\uDE0E';
-    badgeEl.title = 'WAS - WhatsApp Stealth\n' + (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ' \u2014 ' + waHookCount() + ' WhatsApp + ' + (state.hooks.length - waHookCount()) + ' wa-js hooks, ' + state.blocked + ' receipts blocked' : 'WARNING: WhatsApp receipt functions NOT hooked')) + '\nClick: history \u00b7 Drag: move \u00b7 Double-click: hide';
+    badgeEl.title = 'WAS - WhatsApp Stealth\n' + (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ' \u2014 ' + waHookCount() + ' WhatsApp + ' + (state.hooks.length - waHookCount()) + ' wa-js hooks, ' + state.blocked + ' receipts blocked' : 'WARNING: WhatsApp receipt functions NOT hooked')) + (instance.duplicates ? '\nWARNING: ' + (instance.duplicates + 1) + ' copies of WAS are installed - remove the extra one in Tampermonkey' : '') + '\nClick: history \u00b7 Drag: move \u00b7 Double-click: hide';
   }
 
   // ---------- Names: saved name, WhatsApp display name, number, group subject ----------
@@ -1895,6 +1964,8 @@
       var modCount = null; try { modCount = Object.keys(W.loader.moduleRequire.m).length; } catch (e) {}
       return {
         script: VERSION, waJs: (W && W.version) || null, time: nowISO(), ua: navigator.userAgent, page: location.origin + location.pathname,
+        instances: { duplicates: instance.duplicates, duplicateVersions: instance.duplicateVersions.slice(), ignoredSecondWPP: instance.ignoredWPP },
+        metaLoader: { __d: typeof window.__d, require: typeof window.require, guard: Object.assign({}, instance.loader), loaderType: (W && W.loader && W.loader.loaderType) || null },
         wpp: { present: !!W, loader: !!(W && W.loader), isReady: !!(W && W.isReady), isFullReady: !!(W && W.isFullReady), webpackModules: modCount,
           apis: { openChatAt: !!(W && W.chat && W.chat.openChatAt), openChatBottom: !!(W && W.chat && W.chat.openChatBottom), downloadMedia: !!(W && W.chat && W.chat.downloadMedia), getPnLidEntry: !!(W && W.contact && W.contact.getPnLidEntry), MsgStore: !!(W && W.whatsapp && W.whatsapp.MsgStore) } },
         stealth: { on: state.on, internalHooks: waHookCount(), wajsHooks: state.hooks.length - waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked,
@@ -2345,9 +2416,10 @@
     copyDiagnostics: function () { return diagnosticsText().then(copyText); },
     logs: function () { return logBuf.map(fmtLine).join('\n'); },
     status: function () {
-      var s = { version: VERSION, waJs: window.WPP && window.WPP.version, on: state.on, wppReady: state.wppReady, internalHooks: waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
+      var s = { version: VERSION, waJs: window.WPP && window.WPP.version, duplicates: instance.duplicates, on: state.on, wppReady: state.wppReady, internalHooks: waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
       log('status', s);
       if (!s.internalHooks) logW('WARNING: WhatsApp receipt functions not hooked = do not trust stealth.');
+      if (instance.duplicates) logW('WARNING: ' + (instance.duplicates + 1) + ' copies of WAS are installed. Remove the extra one in Tampermonkey.');
       return s;
     },
     history: function () { if (!panelEl) showPanel(); return idb.all(); },
@@ -2411,6 +2483,21 @@
       captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride, resetSettings: resetSettings, exportCache: exportCache }
   };
 
+  // Pin the API: copies older than 6.8.8 have no duplicate check, but every version assigns window.waStealth, so a
+  // later assignment means another copy is running. Keep ours and raise the duplicate warning.
+  (function pinApi() {
+    var api = window.waStealth;
+    try {
+      Object.defineProperty(window, 'waStealth', { configurable: true, enumerable: true, get: function () { return api; },
+        set: function (v) {
+          if (!v || v === api) return;
+          var ver = (v && v.version) || '?';
+          instance.duplicates++; instance.duplicateVersions.push(ver);
+          var msg = 'WAS: another copy of this userscript (v' + ver + ') is also running next to v' + VERSION + '. Disable or delete it in Tampermonkey.';
+          if (typeof instance.onDuplicate === 'function') instance.onDuplicate(msg); else logE(msg);
+        } });
+    } catch (e) {}
+  })();
   loadLogs();
   loadConfig();
   applyTheme('light'); // user default = white; overridden below by the stored choice
@@ -2421,5 +2508,6 @@
   waitForWPP(); observe();
   setInterval(updateBadge, 5000);
   setInterval(function () { if (config) pruneRetention(); }, 3600000); // hourly retention/size sweep
+  instance.onDuplicate = function (msg) { logE(msg); whenBody(function () { updateBadge(); waInfo(msg); }); };
   log('WAS - WhatsApp Stealth loaded v' + VERSION + ', stealth ON. waStealth.status() to verify. Badge on the left edge; click it for history.');
 })();
