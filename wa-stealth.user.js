@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WA Stealth Read
 // @namespace    https://web.whatsapp.com/
-// @version      6.3.0
+// @version      6.4.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read, edit/delete history in local IndexedDB, stealth media download/play. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.3.0';
+  var VERSION = '6.4.0';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, counts: { new: 0, edit: 0, revoke: 0 } };
   function log() { console.log.apply(console, ['[wa-stealth]'].concat([].slice.call(arguments))); }
@@ -163,7 +163,34 @@
   //  and the URL regex could fake-200 unrelated requests and break media downloads.)
 
   // ---------- Layer 2: function hooks ----------
-  var HOOK_NAMES = ['sendSeen', 'markSeen', 'markChatRead', 'markIsRead', 'markMessageAsRead', 'sendPlayedReceipt', 'markPlayed', 'sendReceipt'];
+  // 'sendReceipt' is intentionally NOT hooked: in WhatsApp it is the generic sender that also sends delivery receipts.
+  var HOOK_NAMES = ['sendSeen', 'markSeen', 'markChatRead', 'markIsRead', 'markMessageAsRead', 'sendPlayedReceipt', 'markPlayed'];
+  // WhatsApp's own internal modules (not wa-js's wrappers) that send read / seen / played / status-view receipts.
+  // Each is identified by a sibling export so an unrelated module that happens to share a name is never touched.
+  var WA_TARGETS = [
+    { marker: 'prepareChatReadReceiptOrigins', fns: ['markChatRead', 'markEditedMsgsRead', 'markStatusRead', 'sendAddOnReadReceipts'] },
+    { marker: 'markUnseen', fns: ['sendSeen', 'sendSeenDebounced', 'markSeen'] },
+    { marker: 'canMarkPlayed', fns: ['markPlayed'] }
+  ];
+  var waScanned = false;
+  function hookWhatsAppModules() {
+    var L = window.WPP && window.WPP.loader, req = L && L.moduleRequire;
+    if (!req || !req.m) return;
+    var found = 0;
+    Object.keys(req.m).forEach(function (id) {
+      var m; try { m = req(id); } catch (e) { return; }
+      if (!m || typeof m !== 'object') return;
+      WA_TARGETS.forEach(function (t) {
+        var has; try { has = Object.prototype.hasOwnProperty.call(m, t.marker); } catch (e) { return; }
+        if (!has) return;
+        found++;
+        t.fns.forEach(function (n) { hookFn(m, n, 'WA.' + t.marker); });
+      });
+    });
+    waScanned = true;
+    if (found < WA_TARGETS.length) log('WARNING: only ' + found + '/' + WA_TARGETS.length + ' internal WhatsApp receipt modules found');
+  }
+  function waHookCount() { return state.hooks.filter(function (h) { return h.indexOf('WA.') === 0; }).length; }
   function hookFn(obj, name, path) {
     try {
       if (!obj || typeof obj[name] !== 'function' || obj[name].__waStealth) return;
@@ -203,9 +230,10 @@
         if (m && (typeof m === 'object' || typeof m === 'function')) HOOK_NAMES.forEach(function (n) { hookFn(m, n, 'WPP.whatsapp.' + mod); });
       });
     } catch (e) { log('scan failed', e); }
+    if (full && (!waScanned || !waHookCount())) { try { hookWhatsAppModules(); } catch (e) { log('internal hook scan failed', e); } }
     updateBadge();
-    if (state.hooks.length) log('hooks active:', state.hooks.join(', '));
-    else if (full) log('WARNING: no hooks found. Stealth NOT reliable.');
+    if (waHookCount()) log('hooks active:', state.hooks.join(', '));
+    else if (full) log('WARNING: WhatsApp receipt functions not hooked. Stealth NOT reliable.');
   }
   function waitForWPP(tries) {
     tries = tries || 0;
@@ -213,10 +241,10 @@
       bindEvents();
       window.WPP.loader.onFullReady(installHooks);
       setTimeout(installHooks, 20000);
-      setInterval(function () { if (!state.hooks.length) installHooks(); }, 60000);
+      setInterval(function () { if (!waHookCount()) installHooks(); }, 60000);
     } else if (window.WPP && (window.WPP.isReady || window.WPP.chat)) {
       installHooks(); setTimeout(installHooks, 5000); setTimeout(installHooks, 20000);
-      setInterval(function () { if (!state.hooks.length) installHooks(); }, 60000);
+      setInterval(function () { if (!waHookCount()) installHooks(); }, 60000);
     } else if (tries < 60) setTimeout(function () { waitForWPP(tries + 1); }, 1000);
     else { log('WARNING: WA-JS never loaded'); updateBadge(); }
   }
@@ -291,10 +319,10 @@
     }
     if (!state.badge) { badgeEl.style.display = 'none'; return; }
     badgeEl.style.display = 'flex';
-    var ok = state.on && state.hooks.length > 0;
+    var ok = state.on && waHookCount() > 0;
     badgeEl.style.background = !state.on ? '#666' : (ok ? '#128c4a' : '#c62828');
     badgeEl.textContent = 'S';
-    badgeEl.title = (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ', ' + state.hooks.length + ' hooks, blocked ' + state.blocked : 'Stealth WARNING: no hooks')) + ' - click for history, drag to move, double-click to hide';
+    badgeEl.title = (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ', ' + waHookCount() + ' WhatsApp + ' + (state.hooks.length - waHookCount()) + ' wa-js hooks, blocked ' + state.blocked : 'Stealth WARNING: WhatsApp receipt functions NOT hooked')) + ' - click for history, drag to move, double-click to hide';
   }
 
   // ---------- Panel: history + import/export ----------
@@ -588,6 +616,15 @@
     else if (/^audio/.test(t)) { media = document.createElement('audio'); media.controls = true; media.autoplay = true; }
     else if (/pdf/.test(t)) { media = document.createElement('embed'); media.type = 'application/pdf'; media.style.width = '92vw'; media.style.height = '92vh'; }
     else if (/^image/.test(t) || directUrl) { media = document.createElement('img'); }
+    else if (/^text\/|json|xml/.test(t)) { // .txt / .md / .csv / .json: show as plain text
+      if (owned) URL.revokeObjectURL(url);
+      var pre = document.createElement('pre');
+      pre.style.cssText = 'max-width:92vw;max-height:88vh;overflow:auto;background:#111;color:#eee;padding:16px;border-radius:8px;font:13px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;margin:0';
+      pre.textContent = 'loading...';
+      blob.text().then(function (s) { pre.textContent = s.length > 500000 ? s.slice(0, 500000) + '\n\n... (truncated; use Download for the full file)' : s; });
+      overlay('wa-stealth-viewer', pre);
+      return;
+    }
     else { if (owned) URL.revokeObjectURL(url); saveBlob(blob); return; } // unknown type: just download it
     media.src = url; media.style.maxWidth = '92vw'; media.style.maxHeight = '92vh';
     overlay('wa-stealth-viewer', media, function () { if (media.pause) media.pause(); if (owned) URL.revokeObjectURL(url); });
@@ -619,7 +656,7 @@
       addBtn(host, 'Listen', 'Download and play here, no played receipt', function () {
         downloadBlob(id).then(playBlob).catch(function (e) {
           var pb = host.querySelector('button[aria-label*="play" i], [data-testid*="play" i]');
-          var warn = state.hooks.length ? '' : '\n\nWARNING: no receipt hooks are active, so native playback WILL send a "played" receipt.';
+          var warn = waHookCount() ? '' : '\n\nWARNING: no receipt hooks are active, so native playback WILL send a "played" receipt.';
           if (pb) waConfirm('Stealth download failed: ' + e.message + '\n\nUse WhatsApp\'s own player instead?' + warn, function () { pb.click(); });
           else waInfo('Stealth play failed: ' + e.message);
         });
@@ -722,9 +759,9 @@
     off: function () { state.on = false; updateBadge(); log('OFF'); return this.status(); },
     badge: function (show) { state.badge = show !== false; updateBadge(); return state.badge; },
     status: function () {
-      var s = { version: VERSION, on: state.on, wppReady: state.wppReady, hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
+      var s = { version: VERSION, on: state.on, wppReady: state.wppReady, internalHooks: waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
       log('status', s);
-      if (!s.hooks.length) log('WARNING: no hooks = do not trust stealth.');
+      if (!s.internalHooks) log('WARNING: WhatsApp receipt functions not hooked = do not trust stealth.');
       return s;
     },
     history: function () { if (!panelEl) showPanel(); return idb.all(); },
