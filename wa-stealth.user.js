@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.7.0
+// @version      6.8.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.6.0';
+  var VERSION = '6.8.0';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -47,7 +47,21 @@
     L + ' [style*="#ffd180"]{color:#9a6a00!important}',
     L + ' [style*="#ffb3ba"]{color:#b3261e!important}',
     // Keep white text on the coloured (green/red) accent surfaces (buttons, active tabs)
-    L + ' [style*="#128c4a"],' + L + ' [style*="#005c4b"],' + L + ' [style*="#f15c6d"]{color:#ffffff!important}'
+    L + ' [style*="#128c4a"],' + L + ' [style*="#005c4b"],' + L + ' [style*="#f15c6d"]{color:#ffffff!important}',
+    // Colours set via element.style (buttons, tabs, cards) serialize to rgb(), so the hex rules above miss them.
+    // These match the rgb() forms Chrome produces, so .style-built surfaces theme correctly too.
+    L + ' [style*="rgb(11, 20, 26)"],' + L + ' [style*="rgb(31, 44, 52)"]{background-color:#ffffff!important}',
+    L + ' [style*="rgb(17, 27, 33)"]{background-color:#f6f8fa!important}',
+    L + ' [style*="rgb(32, 44, 51)"]{background-color:#eef1f4!important}',
+    L + ' [style*="rgb(42, 57, 66)"]{background-color:#e7ebef!important;border-color:#d7dde3!important}',
+    L + ' [style*="rgb(90, 31, 38)"]{background-color:#fbe3e5!important}',
+    L + ' [style*="rgb(134, 150, 160)"],' + L + ' [style*="rgb(102, 102, 119)"]{color:#44515a!important}',
+    L + ' [style*="rgb(138, 180, 248)"]{color:#1a66c9!important}',
+    L + ' [style*="rgb(255, 138, 128)"]{color:#c0392b!important}',
+    L + ' [style*="rgb(255, 209, 128)"]{color:#9a6a00!important}',
+    L + ' [style*="rgb(255, 179, 186)"]{color:#b3261e!important}',
+    // accent surfaces (green/red) keep white text
+    L + ' [style*="rgb(18, 140, 74)"],' + L + ' [style*="rgb(0, 92, 75)"],' + L + ' [style*="rgb(241, 92, 109)"]{color:#ffffff!important}'
   ].join('\n');
   function injectTheme() { if (document.getElementById('wa-stealth-theme')) return; var st = document.createElement('style'); st.id = 'wa-stealth-theme'; st.textContent = THEME_CSS; (document.head || document.documentElement).appendChild(st); }
   function applyTheme(t) { state.theme = t === 'dark' ? 'dark' : 'light'; injectTheme(); document.documentElement.setAttribute('data-was-theme', state.theme); updateThemeChips(); }
@@ -1373,6 +1387,47 @@
       return saveConfig();
     });
   }
+  // Per-chat override editor, openable straight from a chat (header button) without going into full Settings.
+  function showChatOverride(jid) {
+    if (!jid) { toast('Open a chat first'); return; }
+    resolveInfo(jid).then(function () {
+      var box = document.createElement('div'); box.className = 'was-root';
+      box.style.cssText = 'background:#0b141a;color:#e9edef;width:460px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+      box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDE0E</span><b style="flex:1">WAS capture for this chat</b></div><div id="was-ov-body" style="padding:12px"></div>';
+      overlay('wa-stealth-chatovr', box); shieldKeys(box);
+      renderOverrideBody(box.querySelector('#was-ov-body'), jid);
+    });
+  }
+  function renderOverrideBody(body, jid) {
+    var S = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
+    var B = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
+    var persist = function () { saveConfig(); toast('Saved'); };
+    body.innerHTML = '';
+    var name = document.createElement('div'); name.style.cssText = 'margin-bottom:10px;font-weight:600'; name.setAttribute('dir', 'auto'); name.textContent = personText(jid); body.appendChild(name);
+    var mt = document.createElement('label'); mt.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin-bottom:10px';
+    var mcb = document.createElement('input'); mcb.type = 'checkbox'; mcb.checked = !!config.overrides[jid]; mcb.style.marginTop = '2px';
+    mcb.onchange = function () { if (mcb.checked) { if (!config.overrides[jid]) config.overrides[jid] = {}; } else { delete config.overrides[jid]; } persist(); renderOverrideBody(body, jid); };
+    mt.appendChild(mcb); mt.appendChild(document.createTextNode(' Use custom settings for this chat (otherwise it follows your global defaults)')); body.appendChild(mt);
+    if (!config.overrides[jid]) {
+      var hint = document.createElement('div'); hint.style.cssText = 'color:#8696a0'; hint.textContent = 'This chat currently uses your global WAS settings.'; body.appendChild(hint);
+    } else {
+      var o = config.overrides[jid];
+      var dis = document.createElement('label'); dis.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#ffb3ba';
+      var dcb = document.createElement('input'); dcb.type = 'checkbox'; dcb.checked = !!o.disabled; dcb.onchange = function () { o.disabled = dcb.checked; persist(); }; dis.appendChild(dcb); dis.appendChild(document.createTextNode(' Record nothing from this chat')); body.appendChild(dis);
+      function numRow(label, val, onSet) {
+        var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0';
+        var sp = document.createElement('span'); sp.style.cssText = 'flex:1;color:#8696a0'; sp.textContent = label;
+        var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.placeholder = 'inherit'; inp.value = (val === 0 || val) ? val : ''; inp.style.cssText = S + ';width:90px';
+        inp.oninput = function () { onSet(inp.value === '' ? undefined : Math.max(0, +inp.value || 0)); }; row.appendChild(sp); row.appendChild(inp); return row;
+      }
+      body.appendChild(numRow('Keep history for (days)', o.retentionDays, function (v) { if (v === undefined) delete o.retentionDays; else o.retentionDays = v; persist(); }));
+      body.appendChild(numRow('Max attachment (MB)', o.maxMediaMB, function (v) { if (v === undefined) delete o.maxMediaMB; else o.maxMediaMB = v; persist(); }));
+      var cl = document.createElement('div'); cl.style.cssText = 'color:#8696a0;margin:6px 0 2px'; cl.textContent = 'Record these:'; body.appendChild(cl);
+      var grid = document.createElement('div'); grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px'; var ec = effCfg(jid).capture;
+      CATS.forEach(function (k) { var l = document.createElement('label'); l.style.cssText = 'display:flex;align-items:center;gap:6px'; var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = ec[k] !== false; cb.onchange = function () { if (!o.capture) o.capture = {}; o.capture[k] = cb.checked; persist(); }; l.appendChild(cb); l.appendChild(document.createTextNode(CAT_LABELS[k])); grid.appendChild(l); }); body.appendChild(grid);
+    }
+    var open = document.createElement('button'); open.textContent = 'Open full WAS settings \u2192'; open.style.cssText = B + ';margin-top:12px'; open.onclick = function () { var m = document.getElementById('wa-stealth-chatovr'); if (m && m.__close) m.__close(); showSettingsPanel(); }; body.appendChild(open);
+  }
   function showSettingsPanel() {
     var box = document.createElement('div');
     box.className = 'was-root';
@@ -1419,7 +1474,15 @@
     var tl = document.createElement('span'); tl.style.cssText = 'flex:1;color:#d1d7db'; tl.textContent = 'Theme';
     var light = btn('\u263C White', function () { applyTheme('light'); idb.putSetting('theme', 'light'); mark(); });
     var dark = btn('\u263E Black', function () { applyTheme('dark'); idb.putSetting('theme', 'dark'); mark(); });
-    function mark() { light.style.outline = state.theme === 'light' ? '2px solid #128c4a' : 'none'; dark.style.outline = state.theme === 'dark' ? '2px solid #128c4a' : 'none'; }
+    // Selected theme = solid green (accent) button; unselected = neutral. Avoids an accent-coloured outline,
+    // which would otherwise trip the "white text on accent" rule and wash the button out.
+    function mark() {
+      [[light, 'light'], [dark, 'dark']].forEach(function (p) {
+        var on = state.theme === p[1];
+        p[0].style.background = on ? '#128c4a' : '#2a3942';
+        p[0].style.color = on ? '#fff' : '';
+      });
+    }
     mark();
     trow.appendChild(tl); trow.appendChild(light); trow.appendChild(dark); ap.appendChild(trow); body.appendChild(ap);
     // Global
@@ -1579,20 +1642,23 @@
       var host = el.parentElement; if (!host) return;
       addBtn(host, 'view-once?', 'Why this cannot open on web', function () { waInfo('View-once media cannot be opened on WhatsApp Web, phone only. Stealth does not bypass this.'); });
     });
-    // Profile-photo button in the open chat's header (reads the current chat on click, so it survives chat switches).
+    // WAS buttons in the open chat's header: profile photo + per-chat capture settings.
+    // Each reads the current chat on click, so they survive chat switches.
     try {
       var header = document.querySelector('#main header');
-      if (header && !header.querySelector('[data-was-dp]')) {
-        var dpb = document.createElement('button'); dpb.setAttribute('data-was-dp', '1'); dpb.textContent = '\uD83D\uDE0E photo';
-        dpb.title = 'View / download this chat\u2019s profile photo (no receipts)';
-        dpb.style.cssText = 'font:11px system-ui;margin:0 8px;padding:3px 10px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;flex:none;align-self:center';
-        dpb.addEventListener('click', function (e) {
-          e.stopPropagation(); e.preventDefault();
-          var ac = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat();
-          var jid = ac && serialize(ac.id); if (!jid) { toast('Open a chat first'); return; }
-          profilePicBlob(jid).then(function (bl) { viewBlob(bl); }).catch(function (err) { toast('Profile photo: ' + err.message); });
-        });
-        header.insertBefore(dpb, header.firstChild);
+      if (header && !header.querySelector('[data-was-hdr]')) {
+        var grp = document.createElement('div'); grp.setAttribute('data-was-hdr', '1');
+        grp.style.cssText = 'display:flex;gap:6px;align-items:center;margin:0 8px;flex:none';
+        function activeJid() { var ac = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat(); return ac && serialize(ac.id); }
+        function hbtn(label, title, fn) {
+          var b = document.createElement('button'); b.textContent = label; b.title = title;
+          b.style.cssText = 'font:11px system-ui;padding:3px 10px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer';
+          b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); var j = activeJid(); if (!j) { toast('Open a chat first'); return; } fn(j); });
+          return b;
+        }
+        grp.appendChild(hbtn('\uD83D\uDE0E photo', 'View / download this chat\u2019s profile photo (no receipts)', function (j) { profilePicBlob(j).then(function (bl) { viewBlob(bl); }).catch(function (err) { toast('Profile photo: ' + err.message); }); }));
+        grp.appendChild(hbtn('\uD83D\uDE0E capture', 'Per-chat WAS capture settings (retention, size, what to record)', function (j) { showChatOverride(j); }));
+        header.insertBefore(grp, header.firstChild);
       }
     } catch (e) {}
   }
@@ -1728,8 +1794,9 @@
   var dbg = { el: null, tab: 'console', picked: null, picking: false, hover: null, hl: null, code: '', filter: '', level: 'all', snippets: [] };
   var BTN = 'background:#2a3942;color:#e9edef;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
   // Accent buttons: clean styles with NO #2a3942 base, so the light-theme grey-bg rule can't override their colour.
+  // One green everywhere (#128c4a) - the lighter "Copy diagnostics" green.
   var ACC = 'background:#128c4a;color:#fff;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
-  var ACC2 = 'background:#005c4b;color:#fff;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
+  var ACC2 = ACC;
   var INP = 'padding:3px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;font:11px system-ui';
   var MONO = 'font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word';
   function setDebug(on) {
@@ -1801,7 +1868,7 @@
   function renderDebugTab() {
     var body = dbgBody(); if (!body) return;
     if (dbg.tab !== 'dom') stopPicker();
-    dbg.el.querySelectorAll('[data-tab]').forEach(function (b) { b.style.background = b.getAttribute('data-tab') === dbg.tab ? '#005c4b' : '#2a3942'; });
+    dbg.el.querySelectorAll('[data-tab]').forEach(function (b) { b.style.background = b.getAttribute('data-tab') === dbg.tab ? '#128c4a' : '#2a3942'; });
     if (dbg.tab === 'console') renderConsoleTab(body);
     else if (dbg.tab === 'dom') renderDomTab(body);
     else renderJsTab(body);
@@ -2063,7 +2130,7 @@
 
   // Escape closes the top-most open WAS surface (one per press). Works whatever has focus, except inside the PDF
   // plugin, which swallows keys - its title-bar Close covers that.
-  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
+  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
   function closeTopModal() {
     if (dbg.picking) { stopPicker(); return true; } // Esc cancels element-picking first
     var cands = MODAL_IDS.map(function (id) { return document.getElementById(id); }).filter(Boolean);
@@ -2178,7 +2245,7 @@
     importConfig: function (fileOrObj) { if (fileOrObj && typeof fileOrObj.text === 'function') return importConfig(fileOrObj); config = normalizeConfig(fileOrObj && fileOrObj.config ? fileOrObj.config : fileOrObj); return saveConfig(); },
     prune: pruneRetention,
     _test: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, domScan: domScan, decorate: decorate, renderHistory: renderHistory, installHooks: installHooks, parseId: parseId, fillFromId: fillFromId, resolveInfo: resolveInfo, recordLabels: recordLabels, runCode: runCode, showPanel: showPanel, inspectEl: inspectEl, renderDebugTab: renderDebugTab, dbg: dbg, uniqueSel: uniqueSel, genericSel: genericSel,
-      captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType }
+      captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride }
   };
 
   loadLogs();
