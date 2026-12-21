@@ -8,7 +8,7 @@
 // @match        https://web.whatsapp.com/*
 // @run-at       document-start
 // @grant        none
-// @require      https://cdn.jsdelivr.net/npm/@wppconnect/wa-js@4.8.6/dist/wppconnect-wa.js
+// @require      https://raw.githubusercontent.com/kaerez/unshort/main/wppconnect-wa.js
 // ==/UserScript==
 (function () {
   'use strict';
