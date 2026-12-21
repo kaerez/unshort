@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.8.5
+// @version      6.8.6
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
-// @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
+// @description  WhatsApp Stealth
+// @author       Erez Kalman
 // @match        https://web.whatsapp.com/*
 // @run-at       document-start
 // @grant        none
@@ -827,7 +828,7 @@
     if (!m.chatId) where = 'chat unknown';
     else if (m.chatId === 'status@broadcast') where = 'Status';
     else if (isGroupJid(m.chatId)) { var g = infoOf(m.chatId); where = 'in ' + (g.name || 'group ' + iso(jidUser(m.chatId))); }
-    else if (/@newsletter$/.test(m.chatId)) where = 'channel ' + (infoOf(m.chatId).name || iso(jidUser(m.chatId))); 
+    else if (/@newsletter$/.test(m.chatId)) where = 'channel ' + (infoOf(m.chatId).name || iso(jidUser(m.chatId)));
     else where = m.fromMe ? 'DM to ' + personText(m.chatId) : 'DM';
     return { who: who, where: where, canOpen: canOpen };
   }
