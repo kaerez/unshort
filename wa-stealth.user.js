@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.8.1
+// @version      6.8.2
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.8.1';
+  var VERSION = '6.8.2';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -1294,6 +1294,26 @@
     });
   }
   function viewProfilePic(jid) { return profilePicBlob(jid).then(viewBlob).catch(function (e) { toast('Profile photo: ' + e.message); }); }
+  // The media element currently shown in WhatsApp's native status viewer (largest visible blob:/data: image or video).
+  function currentStatusMedia() {
+    var c = [].map.call(document.querySelectorAll('video[src^="blob:"], img[src^="blob:"], img[src^="data:"]'), function (e) { return { el: e, r: e.getBoundingClientRect() }; })
+      .filter(function (x) { return x.r.width > 150 && x.r.height > 150; })
+      .sort(function (a, b) { return (b.r.width * b.r.height) - (a.r.width * a.r.height); });
+    return c[0] && c[0].el;
+  }
+  function downloadCurrentStatus() {
+    var el = currentStatusMedia();
+    if (!el) { toast('No status media to download (text status?)'); return; }
+    fetch(el.src).then(function (r) { return r.blob(); }).then(function (b) { saveBlob(b); toast('Status downloaded'); })
+      .catch(function (e) { toast('Status download failed: ' + e.message); });
+  }
+  // The status viewer's control bar (the ancestor holding both a Pause/Play and a Mute/Unmute button).
+  function statusControlBar() {
+    var p = [].find.call(document.querySelectorAll('[aria-label]'), function (e) { return /^(pause|play)$/i.test(e.getAttribute('aria-label') || '') && e.getBoundingClientRect().top < 140; });
+    if (!p) return null;
+    for (var i = 0, n = p; i < 5 && n; i++, n = n.parentElement) { if (n.querySelector('[aria-label="Mute"],[aria-label="Unmute"]')) return n; }
+    return null;
+  }
   function downloadProfilePic(jid) { return profilePicBlob(jid).then(function (b) { saveBlob(b, 'wa-dp-' + jidUser(jid) + '.jpg'); }).catch(function (e) { toast('Profile photo: ' + e.message); }); }
   // Other people's status updates from wa-js's StatusV3Store (own status excluded).
   function statusContacts() {
@@ -1694,9 +1714,20 @@
           b.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); var j = activeJid(); if (!j) { toast('Open a chat first'); return; } fn(j); });
           return b;
         }
-        grp.appendChild(hbtn('\uD83D\uDE0E photo', 'View / download this chat\u2019s profile photo (no receipts)', function (j) { profilePicBlob(j).then(function (bl) { viewBlob(bl); }).catch(function (err) { toast('Profile photo: ' + err.message); }); }));
-        grp.appendChild(hbtn('\uD83D\uDE0E capture', 'Per-chat WAS capture settings (retention, size, what to record)', function (j) { showChatOverride(j); }));
+        grp.appendChild(hbtn('\uD83D\uDE0E Photo', 'View / download this chat\u2019s profile photo (no receipts)', function (j) { profilePicBlob(j).then(function (bl) { viewBlob(bl); }).catch(function (err) { toast('Profile photo: ' + err.message); }); }));
+        grp.appendChild(hbtn('\uD83D\uDE0E', 'Per-chat WAS capture settings (retention, size, what to record)', function (j) { showChatOverride(j); }));
         header.insertBefore(grp, header.firstChild);
+      }
+    } catch (e) {}
+    // Native status viewer: a "😎 Download" button in the pause/mute control bar, grabbing the current media (no receipt).
+    try {
+      var sbar = statusControlBar();
+      if (sbar && !sbar.querySelector('[data-was-stdl]')) {
+        var sdl = document.createElement('button'); sdl.setAttribute('data-was-stdl', '1');
+        sdl.textContent = '\uD83D\uDE0E Download'; sdl.title = 'Download this status without a receipt';
+        sdl.style.cssText = 'background:#128c4a;color:#fff;border:0;padding:4px 10px;border-radius:8px;cursor:pointer;font:12px system-ui;margin-right:6px;white-space:nowrap;flex:none';
+        sdl.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); downloadCurrentStatus(); });
+        sbar.insertBefore(sdl, sbar.firstChild);
       }
     } catch (e) {}
   }
