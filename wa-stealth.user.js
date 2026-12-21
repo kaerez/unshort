@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.8.8
+// @version      6.9.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -76,14 +76,14 @@
  * Apache License, Version 2.0 (https://apache.org).
  * Copyright (c) WPPConnect Team.
  * (Removing or replacing this third-party library does not alter, limit, or
- * waive the source-available, copyright, or CLA terms governing this software.)
+ * waive the source-available, copyright, or CLA terms governing WAS - WhatsApp Stealth.)
  * ---------------------------------------------------------------------------
  */
 
 
 (function () {
   'use strict';
-  var VERSION = '6.8.8';
+  var VERSION = '6.9.0';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -140,7 +140,7 @@
   })();
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
-  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
+  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, [data-was-hdr], [data-was-stdl], [data-was-strules]';
   function noop() {}
   function nowISO() { return new Date().toISOString(); }
   function fmt(ts) { var d = new Date(ts); return isNaN(d) ? String(ts) : d.toLocaleString('en-GB', { hour12: false }); }
@@ -186,7 +186,10 @@
     L + ' [style*="rgb(255, 209, 128)"]{color:#9a6a00!important}',
     L + ' [style*="rgb(255, 179, 186)"]{color:#b3261e!important}',
     // accent surfaces (green/red) keep white text
-    L + ' [style*="rgb(18, 140, 74)"],' + L + ' [style*="rgb(0, 92, 75)"],' + L + ' [style*="rgb(241, 92, 109)"]{color:#ffffff!important}'
+    L + ' [style*="rgb(18, 140, 74)"],' + L + ' [style*="rgb(0, 92, 75)"],' + L + ' [style*="rgb(241, 92, 109)"]{color:#ffffff!important}',
+    // Ignored history rows: faint yellow in both themes
+    '.was-root .was-ign{background-color:rgba(255,214,90,.10)!important;border-radius:6px}',
+    L + ' .was-ign{background-color:#fff7d1!important}'
   ].join('\n');
   function injectTheme() { if (document.getElementById('wa-stealth-theme')) return; var st = document.createElement('style'); st.id = 'wa-stealth-theme'; st.textContent = THEME_CSS; (document.head || document.documentElement).appendChild(st); }
   function applyTheme(t) { state.theme = t === 'dark' ? 'dark' : 'light'; injectTheme(); document.documentElement.setAttribute('data-was-theme', state.theme); updateThemeChips(); }
@@ -312,29 +315,106 @@
     events: function () { return tx('events', 'readonly', function (s) { return s.getAll(); }); },
     del: function (id) { return tx('messages', 'readwrite', function (s) { return s.delete(id); }); },
     clear: function () { return tx('messages', 'readwrite', function (s) { return s.clear(); }); },
+    clearEvents: function () { return tx('events', 'readwrite', function (s) { return s.clear(); }); },
+    // Remove edit/delete events belonging to these message ids (bare or media: form).
+    delEventsFor: function (ids) {
+      var set = {}; (ids || []).forEach(function (id) { set[id] = 1; set[String(id).replace(/^media:/, '')] = 1; });
+      if (!Object.keys(set).length) return Promise.resolve(0);
+      return tx('events', 'readwrite', function (s) {
+        var n = 0, req = s.openCursor();
+        req.onsuccess = function () { var c = req.result; if (!c) return; if (set[c.value && c.value.id]) { c.delete(); n++; } c.continue(); };
+        return { get result() { return n; } };
+      });
+    },
     getSetting: function (k) { return tx('settings', 'readonly', function (s) { return s.get(k); }); },
     putSetting: function (k, v) { return tx('settings', 'readwrite', function (s) { return s.put({ k: k, v: v }); }); }
   };
 
-  // ---------- Config: retention, size caps, per-category / per-chat capture ----------
-  var CATS = ['text', 'image', 'video', 'voice', 'document', 'sticker', 'status', 'channel'];
+  // ---------- Config: retention, size caps, capture rules ----------
+  // Three layers, most specific wins: global -> chat kind (DM / group / status / channel) -> one chat or status contact.
+  // Override keys: a chat jid (DM, group, channel) or 'status:<contact jid>' for one contact's statuses.
+  var CATS = ['text', 'image', 'video', 'voice', 'document', 'sticker'];          // content types
+  var KINDS = ['dm', 'group', 'status', 'channel'];                              // where a message came from
+  var KIND_LABELS = { dm: 'DMs (1:1)', group: 'Groups', status: 'Status', channel: 'Channels' };
+  var KIND_PLURAL = { dm: 'DMs', group: 'groups', status: 'statuses', channel: 'channels' };
+  var STATUS_JID = 'status@broadcast';
   function defaultCapture() { var c = {}; CATS.forEach(function (k) { c[k] = true; }); return c; }
+  function cleanLayer(o) {
+    o = o && typeof o === 'object' ? o : {};
+    var out = {};
+    if (o.disabled != null) out.disabled = !!o.disabled;
+    if (o.ignored != null) out.ignored = !!o.ignored;   // hidden from history (still recorded)
+    if (o.retentionDays != null && o.retentionDays !== '') out.retentionDays = Math.max(0, +o.retentionDays || 0);
+    if (o.maxMediaMB != null && o.maxMediaMB !== '') out.maxMediaMB = Math.max(0, +o.maxMediaMB || 0);
+    if (o.capture && typeof o.capture === 'object') {
+      var c = {}; CATS.forEach(function (k) { if (o.capture[k] != null) c[k] = !!o.capture[k]; });
+      if (Object.keys(c).length) out.capture = c;
+    }
+    return out;
+  }
   function normalizeConfig(v) {
     v = v || {};
-    var g = v.global || {};
+    var g = v.global || {}, gcap = g.capture || {};
+    var kinds = {}; KINDS.forEach(function (k) { kinds[k] = cleanLayer(v.kinds && v.kinds[k]); });
+    var overrides = {};
+    Object.keys(v.overrides && typeof v.overrides === 'object' ? v.overrides : {}).forEach(function (j) {
+      if (j === STATUS_JID) { if (!Object.keys(kinds.status).length) kinds.status = cleanLayer(v.overrides[j]); return; } // pre-6.9 "all statuses" override
+      overrides[j] = cleanLayer(v.overrides[j]);
+    });
+    // Pre-6.9 configs had Status / Channels as capture categories; they are chat kinds now.
+    if (gcap.status === false && kinds.status.disabled == null) kinds.status.disabled = true;
+    if (gcap.channel === false && kinds.channel.disabled == null) kinds.channel.disabled = true;
+    var cap = defaultCapture(); CATS.forEach(function (k) { if (gcap[k] != null) cap[k] = !!gcap[k]; });
     return {
-      global: { retentionDays: +g.retentionDays || 0, maxMediaMB: +g.maxMediaMB || 0, capture: Object.assign(defaultCapture(), g.capture || {}) },
-      overrides: v.overrides && typeof v.overrides === 'object' ? v.overrides : {}
+      global: { retentionDays: Math.max(0, +g.retentionDays || 0), maxMediaMB: Math.max(0, +g.maxMediaMB || 0), capture: cap },
+      kinds: kinds,
+      overrides: overrides
     };
   }
   var config = normalizeConfig(null); // defaults until the stored config loads (capture everything)
-  function loadConfig() { return idb.getSetting('config').then(function (r) { config = normalizeConfig(r && r.v); return config; }); }
+  function loadConfig() {
+    return Promise.all([idb.getSetting('config'), idb.getSetting('ignoreList')]).then(function (rr) {
+      config = normalizeConfig(rr[0] && rr[0].v);
+      var legacy = (rr[1] && Array.isArray(rr[1].v)) ? rr[1].v : null;
+      if (!legacy) return config;
+      // Pre-6.9 kept "ignored" as a separate list; it is an override setting now.
+      legacy.forEach(function (j) {
+        if (!j) return;
+        if (j === STATUS_JID) { config.kinds.status.ignored = true; return; }
+        (config.overrides[j] = config.overrides[j] || {}).ignored = true;
+      });
+      return saveConfig().then(function () { return tx('settings', 'readwrite', function (s) { return s.delete('ignoreList'); }); })
+        .then(function () { log('migrated', legacy.length, 'ignored chats into overrides'); return config; });
+    });
+  }
+  // Effective "ignored" for a record and the row toggle. Unignoring under an ignored kind sets an explicit false.
+  function isIgnored(m) { return !!recCfg(m).ignored; }
+  function pruneOverride(key) { var o = config.overrides[key]; if (o && !Object.keys(o).length) delete config.overrides[key]; }
+  function toggleIgnore(m) {
+    var key = recordKey(m) || (recordKind(m) === 'status' ? '' : m.chatId);
+    var now = isIgnored(m);
+    if (key) {
+      var o = config.overrides[key] = config.overrides[key] || {};
+      if (now) { delete o.ignored; if (effCfg(key).ignored) o.ignored = false; }
+      else o.ignored = true;
+      pruneOverride(key);
+    } else if (recordKind(m)) config.kinds[recordKind(m)].ignored = !now;
+    if (now && recordKind(m) === 'group' && m.author && config.overrides[m.author] && config.overrides[m.author].ignored) { delete config.overrides[m.author].ignored; pruneOverride(m.author); }
+    return saveConfig();
+  }
   function saveConfig() { return idb.putSetting('config', config); }
-  // Which category a record belongs to.
-  function msgCategory(m) {
-    var jid = m.chatId || '';
-    if (jid === 'status@broadcast') return 'status';
+  // Kind of a chat jid or override key. '' when unknown (record without a chat).
+  function jidKind(jid) {
+    jid = String(jid || '');
+    if (!jid) return '';
+    if (jid === STATUS_JID || jid.indexOf('status:') === 0) return 'status';
     if (/@newsletter$/.test(jid)) return 'channel';
+    if (isGroupJid(jid)) return 'group';
+    return 'dm';
+  }
+  function recordKind(m) { return jidKind(m.chatId); }
+  // Content type of a record (independent of where it came from).
+  function msgCategory(m) {
     var t = m.waType || m.type;
     if (t === 'image') return 'image';
     if (t === 'video' || t === 'gif' || t === 'ptv') return 'video';
@@ -343,22 +423,33 @@
     if (t === 'sticker') return 'sticker';
     return 'text';
   }
-  // Merge global + per-chat override into the effective settings for a jid.
-  function effCfg(jid) {
-    var g = config.global, o = config.overrides[jid] || {};
-    return {
-      disabled: !!o.disabled,
-      retentionDays: o.retentionDays != null && o.retentionDays !== '' ? +o.retentionDays : g.retentionDays,
-      maxMediaMB: o.maxMediaMB != null && o.maxMediaMB !== '' ? +o.maxMediaMB : g.maxMediaMB,
-      capture: Object.assign({}, g.capture, o.capture || {})
-    };
+  // Override key for a record's most specific layer: one status contact, or the chat.
+  function recordKey(m) { return recordKind(m) === 'status' ? (m.author ? 'status:' + m.author : '') : (m.chatId || ''); }
+  function applyLayer(e, o) {
+    if (!o) return e;
+    if (o.disabled != null) e.disabled = !!o.disabled;
+    if (o.ignored != null) e.ignored = !!o.ignored;
+    if (o.retentionDays != null && o.retentionDays !== '') e.retentionDays = +o.retentionDays;
+    if (o.maxMediaMB != null && o.maxMediaMB !== '') e.maxMediaMB = +o.maxMediaMB;
+    if (o.capture) Object.assign(e.capture, o.capture);
+    return e;
   }
-  // Effective config for a record, taking the stricter of its chat and (in groups) its author override.
+  function globalCfg() { var g = config.global; return { disabled: false, ignored: false, retentionDays: g.retentionDays, maxMediaMB: g.maxMediaMB, capture: Object.assign({}, g.capture) }; }
+  function kindCfg(kind) { return applyLayer(globalCfg(), kind && config.kinds[kind]); }
+  // Effective settings for a chat jid or override key (global -> kind -> this key).
+  function effCfg(key) {
+    key = String(key || '');
+    if (!key || key === STATUS_JID) return kindCfg(jidKind(key));
+    return applyLayer(kindCfg(jidKind(key)), config.overrides[key]);
+  }
+  // Effective settings for a record. In groups an override on the sender also applies, and the stricter value wins.
   function recCfg(m) {
-    var e = effCfg(m.chatId || '');
-    if (m.author && m.author !== m.chatId && config.overrides[m.author]) {
+    var key = recordKey(m), kind = recordKind(m);
+    var e = key ? effCfg(key) : kindCfg(kind);
+    if (kind === 'group' && m.author && m.author !== m.chatId && config.overrides[m.author]) {
       var a = effCfg(m.author);
       e.disabled = e.disabled || a.disabled;
+      e.ignored = e.ignored || a.ignored;
       CATS.forEach(function (k) { if (a.capture[k] === false) e.capture[k] = false; });
       if (a.retentionDays && (!e.retentionDays || a.retentionDays < e.retentionDays)) e.retentionDays = a.retentionDays;
       if (a.maxMediaMB && (!e.maxMediaMB || a.maxMediaMB < e.maxMediaMB)) e.maxMediaMB = a.maxMediaMB;
@@ -483,7 +574,7 @@
   function recordEdit(ev) {
     var m = ev.msg || ev, id = serialize(ev.id) || msgId(m), newText = msgText(m);
     if (!id || isOwnId(id, m)) return Promise.resolve(); // incoming only
-    var ech = (parseId(id) || {}).chat; if (ech && effCfg(ech).disabled) return Promise.resolve();
+    var ep = parseId(id); if (ep && recCfg({ chatId: ep.chat, author: ep.participant }).disabled) return Promise.resolve();
     return withLock(id, function () {
       return getRec(id).then(function (old) {
         var at = nowISO();
@@ -500,7 +591,7 @@
   function recordRevoke(ev) {
     var id = serialize(ev.refId) || serialize(ev.id);
     if (!id || isOwnId(id, ev.msg || ev)) return Promise.resolve(); // incoming only
-    var rch = (parseId(id) || {}).chat; if (rch && effCfg(rch).disabled) return Promise.resolve();
+    var rp = parseId(id); if (rp && recCfg({ chatId: rp.chat, author: rp.participant }).disabled) return Promise.resolve();
     return withLock(id, function () {
       return getRec(id).then(function (old) {
         if (old && old.deletedAt) return; // already recorded (WPP event and DOM scan both report deletions)
@@ -594,7 +685,7 @@
     return idb.all().then(function (all) {
       var now = Date.now(), delIds = [], blobJobs = [];
       (all || []).forEach(function (m) {
-        var e = effCfg(m.chatId || '');
+        var e = recCfg(m);
         if (e.retentionDays > 0) {
           var age = now - (recordSortKey(m) || toMs(m.seenAt));
           if (age > e.retentionDays * 86400000) { delIds.push(m.id); return; }
@@ -1010,37 +1101,101 @@
     panelEl.style.left = left + 'px'; panelEl.style.top = top + 'px';
   }
   function isMediaRecord(m) { return String(m.id).indexOf('media:') === 0 || MEDIA_TYPES.indexOf(m.waType || m.type) > -1; }
+  // History filters (kept across panel opens and reloads).
+  var SHOW_OPTS = [['deleted', 'Deleted'], ['edited', 'Edited'], ['media', 'Saved media'], ['other', 'Other captured']];
+  var CAT_OPTS = [['text', 'Text'], ['image', 'Images'], ['video', 'Video'], ['voice', 'Voice / audio'], ['document', 'Documents'], ['sticker', 'Stickers']];
+  var KIND_OPTS = KINDS.map(function (k) { return [k, KIND_LABELS[k]]; });
+  function defaultFilters() { return { show: ['deleted', 'edited', 'media'], kind: KINDS.slice(), cat: CATS.slice(), ignored: 'hide', q: '', from: '', to: '' }; }
+  var hf = defaultFilters(), hfLoaded = false, histLimit = 200, histToken = 0;
+  function saveFilters() { idb.putSetting('historyFilters', { show: hf.show, kind: hf.kind, cat: hf.cat, ignored: hf.ignored }); }
+  function loadFilters() {
+    if (hfLoaded) return Promise.resolve(hf);
+    return idb.getSetting('historyFilters').then(function (r) {
+      var v = r && r.v; hfLoaded = true;
+      if (v) {
+        var keep = function (arr, allowed) { return Array.isArray(arr) ? arr.filter(function (x) { return allowed.indexOf(x) > -1; }) : null; };
+        hf.show = keep(v.show, SHOW_OPTS.map(function (o) { return o[0]; })) || hf.show;
+        hf.kind = keep(v.kind, KINDS) || hf.kind;
+        hf.cat = keep(v.cat, CATS) || hf.cat;
+        if (/^(hide|show|only)$/.test(v.ignored)) hf.ignored = v.ignored;
+      }
+      return hf;
+    });
+  }
+  // A compact dropdown with checkboxes (one or more), plus All / None.
+  function multiDropdown(label, options, get, set, onChange) {
+    var wrap = document.createElement('span'); wrap.style.cssText = 'position:relative;display:inline-block';
+    var btn = document.createElement('button'); btn.type = 'button';
+    btn.style.cssText = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui;cursor:pointer;white-space:nowrap';
+    var pop = document.createElement('div');
+    pop.style.cssText = 'display:none;position:absolute;top:calc(100% + 4px);left:0;z-index:5;min-width:180px;background:#111b21;border:1px solid #2a3942;border-radius:8px;padding:6px 8px;box-shadow:0 6px 20px rgba(0,0,0,.35)';
+    function summary() {
+      var sel = get(), n = sel.length;
+      var names = options.filter(function (o) { return sel.indexOf(o[0]) > -1; }).map(function (o) { return o[1]; });
+      btn.textContent = label + ': ' + (n === options.length ? 'All' : !n ? 'None' : n <= 2 ? names.join(', ') : n + ' of ' + options.length) + ' \u25BE';
+    }
+    function fill() {
+      pop.textContent = '';
+      options.forEach(function (o) {
+        var l = document.createElement('label'); l.style.cssText = 'display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer;white-space:nowrap';
+        var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = get().indexOf(o[0]) > -1;
+        cb.onchange = function () {
+          var cur = get().filter(function (x) { return x !== o[0]; });
+          if (cb.checked) cur.push(o[0]);
+          set(options.map(function (x) { return x[0]; }).filter(function (x) { return cur.indexOf(x) > -1; })); summary(); onChange();
+        };
+        l.appendChild(cb); l.appendChild(document.createTextNode(o[1])); pop.appendChild(l);
+      });
+      var f = document.createElement('div'); f.style.cssText = 'display:flex;gap:10px;margin-top:4px;padding-top:4px;border-top:1px solid #2a3942';
+      [['All', function () { return options.map(function (x) { return x[0]; }); }], ['None', function () { return []; }]].forEach(function (p) {
+        var a = document.createElement('span'); a.textContent = p[0]; a.style.cssText = 'cursor:pointer;color:#8ab4f8';
+        a.onclick = function () { set(p[1]()); summary(); fill(); onChange(); };
+        f.appendChild(a);
+      });
+      pop.appendChild(f);
+    }
+    function outside(e) { if (!wrap.contains(e.target)) close(); }
+    function close() { pop.style.display = 'none'; document.removeEventListener('mousedown', outside, true); }
+    btn.onclick = function () {
+      if (pop.style.display === 'block') return close();
+      fill(); pop.style.display = 'block'; document.addEventListener('mousedown', outside, true);
+    };
+    wrap.appendChild(btn); wrap.appendChild(pop); summary();
+    wrap.__close = close;
+    return wrap;
+  }
   function showPanel() {
-    if (panelEl) { panelEl.remove(); panelEl = null; return; }
+    if (panelEl) { panelEl.querySelectorAll('span').forEach(function (s) { if (s.__close) s.__close(); }); panelEl.remove(); panelEl = null; return; }
     panelEl = document.createElement('div');
     panelEl.id = 'wa-stealth-panel';
     panelEl.className = 'was-root';
-    panelEl.style.cssText = 'position:fixed;left:64px;top:56px;z-index:99999;width:min(500px,94vw);max-height:84vh;overflow:auto;background:#0b141a;color:#e9edef;font:12px system-ui;padding:0;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.6);border:1px solid #2a3942';
+    panelEl.style.cssText = 'position:fixed;left:64px;top:56px;z-index:99999;width:min(540px,94vw);max-height:84vh;overflow:auto;background:#0b141a;color:#e9edef;font:12px system-ui;padding:0;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.6);border:1px solid #2a3942';
     var PINP = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
     var PBTN = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
     panelEl.innerHTML =
       '<div id="was-drag" style="cursor:move;user-select:none;touch-action:none;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#111b21;border-radius:12px 12px 0 0;border-bottom:1px solid #2a3942">' +
         '<span style="font-size:16px">\uD83D\uDE0E</span><b style="flex:1">WAS \u2014 WhatsApp Stealth <span style="color:#667;font-weight:400">v' + VERSION + '</span></b>' +
         '<span id="was-theme" data-was-themechip="1" title="Switch light / dark" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u263C Light</span>' +
-        '<span id="was-settings" title="Retention, size limits, per-chat capture" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u2699 Settings</span>' +
+        '<span id="was-settings" title="Retention, size limits, capture and ignore rules" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u2699 Settings</span>' +
         '<span id="was-statuspanel" title="Statuses & profile photos" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Statuses</span>' +
         '<span id="was-close" title="Close" style="cursor:pointer;padding:2px 8px;border-radius:6px;background:#2a3942;font-weight:700">\u2715</span></div>' +
       '<div style="padding:10px 12px">' +
-      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">' +
       '<input id="was-q" placeholder="Search name, number, group, text" style="' + PINP + ';flex:1;min-width:150px">' +
-      '<select id="was-type" style="' + PINP + '"><option value="">Edited + deleted + media</option><option value="deleted">Deleted</option><option value="edited">Edited</option><option value="all">All captured</option></select>' +
-      '<select id="was-cat" style="' + PINP + '"><option value="">Any type</option><option value="text">Text</option><option value="image">Images</option><option value="video">Video</option><option value="voice">Voice</option><option value="document">Documents</option><option value="sticker">Stickers</option><option value="status">Status</option><option value="channel">Channels</option></select>' +
-      '<select id="was-chat" style="' + PINP + '"><option value="">Groups + 1:1</option><option value="group">Groups only</option><option value="direct">1:1 only</option></select>' +
-      '<label style="align-self:center;color:#8696a0"><input type="checkbox" id="was-show-ignored"> show ignored</label>' +
       '<input type="date" id="was-from" title="From date" style="' + PINP + '">' +
       '<input type="date" id="was-to" title="To date" style="' + PINP + '"></div>' +
+      '<div id="was-dd" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;align-items:center"></div>' +
+      '<div id="was-ign" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;color:#8696a0;align-items:center">Ignored:' +
+        '<label><input type="radio" name="was-ign" value="hide"> hide</label>' +
+        '<label><input type="radio" name="was-ign" value="show"> show</label>' +
+        '<label><input type="radio" name="was-ign" value="only"> only ignored</label></div>' +
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
-      '<button id="was-export" style="' + PBTN + '">Export filtered</button><button id="was-export-all" style="' + PBTN + '">Export all</button><button id="was-import" style="' + PBTN + '">Import</button>' +
-      '<button id="was-refresh" style="' + PBTN + '">Refresh</button><button id="was-del-filtered" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete filtered</button><button id="was-clear" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete all</button>' +
+      '<button id="was-export" title="Exports every entry matching the current filters" style="' + PBTN + '">Export filtered</button><button id="was-export-all" style="' + PBTN + '">Export all</button><button id="was-import" style="' + PBTN + '">Import</button>' +
+      '<button id="was-refresh" style="' + PBTN + '">Refresh</button><button id="was-del-filtered" title="Deletes every entry matching the current filters" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete filtered</button><button id="was-clear" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete all</button>' +
       '<label style="align-self:center;margin-left:auto;color:#8696a0" title="Console, DOM inspector, JS"><input type="checkbox" id="was-debug"> Debug</label>' +
       '<input type="file" id="was-file" accept=".json,application/json" style="display:none"></div>' +
-      '<div style="color:#667;margin:2px 0 6px">Click a chat name to open the chat \u00b7 click a message to jump to it.</div>' +
-      '<div id="was-count" style="color:#8696a0;margin:4px 0"></div><div id="was-list">loading\u2026</div></div>';
+      '<div style="color:#667;margin:2px 0 6px">Click a chat name to open the chat \u00b7 click a message to jump to it \u00b7 \u2699 edits the capture / ignore rules for that chat.</div>' +
+      '<div id="was-count" style="color:#8696a0;margin:4px 0"></div><div id="was-list">loading\u2026</div><div id="was-more" style="margin-top:8px"></div></div>';
     document.body.appendChild(panelEl);
     shieldKeys(panelEl);
     idb.getSetting('panelPos').then(function (r) {
@@ -1075,74 +1230,126 @@
     dcb.checked = state.debug;
     dcb.onchange = function () { setDebug(dcb.checked); };
     var qTimer = null;
-    ['#was-q', '#was-type', '#was-cat', '#was-chat', '#was-show-ignored', '#was-from', '#was-to'].forEach(function (sel) {
-      // one listener (input fires for every control), debounced so typing doesn't re-render per keystroke
-      panelEl.querySelector(sel).addEventListener('input', function () { clearTimeout(qTimer); qTimer = setTimeout(renderHistory, 150); });
+    var changed = function (persist) { histLimit = 200; if (persist) saveFilters(); clearTimeout(qTimer); qTimer = setTimeout(renderHistory, 150); };
+    var host = panelEl;
+    loadFilters().then(function () {
+      if (panelEl !== host) return;
+      var dd = panelEl.querySelector('#was-dd');
+      dd.appendChild(multiDropdown('Show', SHOW_OPTS, function () { return hf.show; }, function (v) { hf.show = v; }, function () { changed(true); }));
+      dd.appendChild(multiDropdown('From', KIND_OPTS, function () { return hf.kind; }, function (v) { hf.kind = v; }, function () { changed(true); }));
+      dd.appendChild(multiDropdown('Type', CAT_OPTS, function () { return hf.cat; }, function (v) { hf.cat = v; }, function () { changed(true); }));
+      var reset = document.createElement('span'); reset.textContent = 'reset filters'; reset.style.cssText = 'cursor:pointer;color:#8ab4f8;margin-left:4px';
+      reset.onclick = function () { var q = hf.q, f = hf.from, t = hf.to; hf = defaultFilters(); hf.q = q; hf.from = f; hf.to = t; saveFilters(); showPanel(); showPanel(); };
+      dd.appendChild(reset);
+      panelEl.querySelector('#was-q').value = hf.q; panelEl.querySelector('#was-from').value = hf.from; panelEl.querySelector('#was-to').value = hf.to;
+      [].forEach.call(panelEl.querySelectorAll('input[name="was-ign"]'), function (r) {
+        r.checked = r.value === hf.ignored;
+        r.onchange = function () { if (r.checked) { hf.ignored = r.value; changed(true); } };
+      });
+      [['#was-q', 'q'], ['#was-from', 'from'], ['#was-to', 'to']].forEach(function (p) {
+        var el = panelEl.querySelector(p[0]);
+        el.addEventListener('input', function () { hf[p[1]] = p[1] === 'q' ? el.value : el.value; changed(false); });
+      });
+      renderHistory();
     });
-    panelEl.querySelector('#was-export').onclick = function () { exportRecords(window.__wasFiltered || [], null, 'filtered'); };
+    // Bulk actions always recompute the filter at click time, so they act on exactly what the list shows (all matches).
+    panelEl.querySelector('#was-export').onclick = function () {
+      filterRecords().then(function (r) {
+        if (!r.msgs.length) return toast('Nothing matches the current filters');
+        var ids = {}; r.msgs.forEach(function (m) { ids[m.id] = 1; });
+        return idb.events().then(function (evs) {
+          return exportRecords(r.msgs, (evs || []).filter(function (e) { return ids[e.id] || ids['media:' + e.id]; }), 'filtered');
+        }).then(function () { toast('Exported ' + r.msgs.length + ' filtered entries'); });
+      });
+    };
     panelEl.querySelector('#was-export-all').onclick = function () { window.waStealth.exportHistory(); };
     panelEl.querySelector('#was-del-filtered').onclick = function () {
-      var list = window.__wasFiltered || [];
-      waConfirm('Delete ' + list.length + ' filtered history entries?', function () {
-        Promise.all(list.map(function (m) { return idb.del(m.id); })).then(renderHistory);
+      filterRecords().then(function (r) {
+        if (!r.msgs.length) return toast('Nothing matches the current filters');
+        waConfirm('Delete the ' + r.msgs.length + ' history entries matching the current filters?\n\n' + filterSummary() + '\n\nThis cannot be undone.', function () {
+          var ids = r.msgs.map(function (m) { return m.id; });
+          Promise.all(ids.map(function (id) { return idb.del(id); })).then(function () { return idb.delEventsFor(ids); })
+            .then(function () { toast('Deleted ' + ids.length + ' entries'); renderHistory(); });
+        });
       });
     };
     panelEl.querySelector('#was-clear').onclick = function () {
-      waConfirm('Delete ALL stealth history?', function () { idb.clear().then(renderHistory); });
+      waConfirm('Delete ALL stealth history (messages, media and edit/delete events)?\n\nSettings are kept. This cannot be undone.', function () {
+        Promise.all([idb.clear(), idb.clearEvents()]).then(renderHistory);
+      });
     };
     var file = panelEl.querySelector('#was-file');
     panelEl.querySelector('#was-import').onclick = function () { file.click(); };
     file.onchange = function () {
       var f = file.files[0]; file.value = '';
-      if (f) window.waStealth.importHistory(f).then(function (n) { waInfo('Imported ' + n + ' entries.'); renderHistory(); }).catch(function (e) { waInfo('Import failed: ' + e.message); });
+      if (f) importHistory(f).then(function (r) { waInfo('Import done: ' + r.summary + '.'); renderHistory(); }).catch(function (e) { waInfo('Import failed: ' + e.message); });
     };
-    renderHistory();
+  }
+  function filterSummary() {
+    var name = function (opts, sel) { return sel.length === opts.length ? 'all' : !sel.length ? 'none' : opts.filter(function (o) { return sel.indexOf(o[0]) > -1; }).map(function (o) { return o[1]; }).join(', '); };
+    return 'Show: ' + name(SHOW_OPTS, hf.show) + '\nFrom: ' + name(KIND_OPTS, hf.kind) + '\nType: ' + name(CAT_OPTS, hf.cat) +
+      '\nIgnored: ' + hf.ignored + (hf.q ? '\nSearch: "' + hf.q + '"' : '') + (hf.from || hf.to ? '\nDates: ' + (hf.from || '\u2026') + ' \u2192 ' + (hf.to || '\u2026') : '');
   }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function blobToDataURL(b) { return new Promise(function (res, rej) { var r = new FileReader(); r.onload = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; r.readAsDataURL(b); }); }
-  function dataURLToBlob(u) { return fetch(u).then(function (r) { return r.blob(); }); }
+  // Decode a data: URL without fetch() (WhatsApp's CSP may block fetching data: URLs).
+  function dataURLToBlob(u) {
+    return new Promise(function (res, rej) {
+      try {
+        u = String(u || ''); var i = u.indexOf(',');
+        if (u.slice(0, 5) !== 'data:' || i < 0) throw new Error('not a data URL');
+        var meta = u.slice(5, i), mime = meta.split(';')[0] || 'application/octet-stream', body = u.slice(i + 1), bytes;
+        if (/;base64$/i.test(meta)) {
+          var bin = atob(body); bytes = new Uint8Array(bin.length);
+          for (var k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+        } else bytes = new TextEncoder().encode(decodeURIComponent(body));
+        res(new Blob([bytes], { type: mime }));
+      } catch (e) { rej(e); }
+    });
+  }
   // Blobs can't go through JSON.stringify, so media is converted to a data URL for export.
   function exportRecords(msgs, events, label) {
     return Promise.all((msgs || []).map(function (m) {
-      if (!(m.blob instanceof Blob)) return m;
       var copy = {}; Object.keys(m).forEach(function (k) { if (k !== 'blob') copy[k] = m[k]; });
-      return blobToDataURL(m.blob).then(function (u) { copy.dataUrl = u; return copy; });
+      if (!(m.blob instanceof Blob)) return copy;
+      return blobToDataURL(m.blob).then(function (u) { copy.dataUrl = u; return copy; }, function (e) {
+        logW('export: could not read media for', m.id, e); copy.versions = (copy.versions || []).concat([{ text: 'media not exported (unreadable blob)', at: nowISO(), kind: 'media-skipped' }]); return copy;
+      });
     })).then(function (out) {
-      var data = { app: 'wa-stealth', version: 4, exportedAt: nowISO(), messages: out };
-      if (events) data.events = events;
+      var data = { app: 'wa-stealth', version: 4, scriptVersion: VERSION, exportedAt: nowISO(), messages: out };
+      if (events) data.events = (events || []).map(function (e) { var c = Object.assign({}, e); delete c.eid; return c; });
       var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       saveBlob(blob, 'wa-stealth-history-' + (label ? label + '-' : '') + Date.now() + '.json');
-      log('exported', out.length, 'messages');
+      log('exported', out.length, 'messages', events ? '+ ' + data.events.length + ' events' : '');
       return data;
     });
   }
 
   function recordDay(m) { return localDay(toMs(m.deletedAt) || toMs(m.editedAt) || toMs(m.ts) || toMs(m.seenAt)); }
   function recordSortKey(m) { return toMs(m.deletedAt) || toMs(m.editedAt) || toMs(m.ts) || toMs(m.seenAt); }
-  var LINK = 'cursor:pointer;color:#8ab4f8;text-decoration:underline dotted';
-  function renderHistory() {
-    if (!panelEl) return;
-    var q = (panelEl.querySelector('#was-q').value || '').toLowerCase();
-    var type = panelEl.querySelector('#was-type').value;
-    var cat = panelEl.querySelector('#was-cat').value;
-    var chatType = panelEl.querySelector('#was-chat').value;
-    var from = panelEl.querySelector('#was-from').value;
-    var to = panelEl.querySelector('#was-to').value;
-    var si = panelEl.querySelector('#was-show-ignored'); var showIgnored = !!(si && si.checked);
-    Promise.all([idb.all(), idb.getSetting('ignoreList')]).then(function (rr) {
-      var all = rr[0], ignoreList = (rr[1] && rr[1].v) || [];
-      window.__wasIgnoreList = ignoreList;
+  // What a record is, for the "Show" filter. A record can be several (an edited message later deleted).
+  function recordFlags(m) {
+    var media = String(m.id).indexOf('media:') === 0;
+    var f = { deleted: !!m.deletedAt, edited: !media && !!(m.editedAt || (m.versions && m.versions.length > 1)), media: media };
+    f.other = !f.deleted && !f.edited && !f.media;
+    return f;
+  }
+  // The single source of truth for "what the list shows": used by the list and by every bulk action.
+  function filterRecords() {
+    var show = hf.show, kinds = hf.kind, cats = hf.cat, ign = hf.ignored;
+    var q = String(hf.q || '').trim().toLowerCase(), from = hf.from, to = hf.to;
+    var allKinds = kinds.length === KINDS.length, allCats = cats.length === CATS.length;
+    return idb.all().then(function (all) {
       (all || []).forEach(fillFromId); // display-time repair; backfillAll() persists it
       var msgs = (all || []).filter(function (m) {
-        var media = String(m.id).indexOf('media:') === 0;
-        if (type === 'deleted' && !m.deletedAt) return false;
-        if (type === 'edited' && !m.editedAt) return false;
-        if (!type && !media && !m.deletedAt && !m.editedAt && !(m.versions && m.versions.length > 1)) return false;
-        if (cat && msgCategory(m) !== cat) return false;
-        if (!showIgnored && (ignoreList.indexOf(m.chatId) > -1 || ignoreList.indexOf(m.author) > -1)) return false;
-        var isGroup = isGroupJid(m.chatId);
-        if (chatType === 'group' && !isGroup) return false;
-        if (chatType === 'direct' && isGroup) return false;
+        var f = recordFlags(m);
+        if (!show.some(function (k) { return f[k]; })) return false;
+        var k = recordKind(m);
+        if (!allKinds && (!k || kinds.indexOf(k) < 0)) return false;
+        if (!allCats && cats.indexOf(msgCategory(m)) < 0) return false;
+        var ig = isIgnored(m);
+        if (ign === 'hide' && ig) return false;
+        if (ign === 'only' && !ig) return false;
         var d = recordDay(m);
         if (from && d && d < from) return false;
         if (to && d && d > to) return false;
@@ -1162,85 +1369,90 @@
           msgs = keep; labels = keepL;
         }
         var order = msgs.map(function (m, i) { return i; }).sort(function (a, b) { return recordSortKey(msgs[b]) - recordSortKey(msgs[a]); });
-        msgs = order.map(function (i) { return msgs[i]; }); labels = order.map(function (i) { return labels[i]; });
-        window.__wasFiltered = msgs;
-        if (!panelEl) return;
-        var countEl = panelEl.querySelector('#was-count');
-        if (countEl) countEl.textContent = msgs.length + ' entries' + (msgs.length > 200 ? ' (showing newest 200)' : '');
-        var html = msgs.length ? '' : 'No entries match. Only messages seen while the script runs are captured.';
-        msgs.slice(0, 200).forEach(function (m, i) {
-          var L = labels[i];
-          var ignored = ignoreList.indexOf(m.chatId) > -1 || ignoreList.indexOf(m.author) > -1;
-          html += '<div style="border-top:1px solid #333;padding:6px 0">' +
-            '<span style="float:right;margin-left:8px"><span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
-            (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-dl="' + i + '">download</span> ' : '') +
-            '<span style="cursor:pointer;color:#8ab4f8" data-copy="' + i + '">copy</span> ' +
-            '<span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span>' +
-            '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
-            (L.canOpen ? '<span style="' + LINK + '" data-jump-chat="' + i + '" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
-            (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
-            (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
-            (m.ts ? '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>' : '') +
-            '<div ' + (L.canOpen ? 'data-jump-msg="' + i + '" style="cursor:pointer" title="Jump to this message in WhatsApp"' : '') + '>';
-          (m.versions || []).forEach(function (v) { var vt = String(v.text || ''); if (vt.length > 300) vt = vt.slice(0, 300) + '...'; html += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(vt) + '</div>'; });
-          html += '</div></div>';
-        });
-        var el = panelEl.querySelector('#was-list');
-        if (!el) return;
-        el.innerHTML = html;
-        el.querySelectorAll('[data-ignore]').forEach(function (btn) {
-          btn.onclick = function () {
-            var m = msgs[Number(btn.getAttribute('data-ignore'))]; if (!m) return;
-            var list = (window.__wasIgnoreList || []).slice();
-            var already = list.indexOf(m.chatId) > -1 || list.indexOf(m.author) > -1;
-            if (already) list = list.filter(function (j) { return j !== m.chatId && j !== m.author; });
-            else [m.chatId, m.author].forEach(function (j) { if (j && list.indexOf(j) < 0) list.push(j); });
-            idb.putSetting('ignoreList', list).then(renderHistory);
-          };
-        });
-        el.querySelectorAll('[data-jump-chat]').forEach(function (n) {
-          n.onclick = function () { var m = msgs[Number(n.getAttribute('data-jump-chat'))]; if (m) jumpToChat(m.chatId); };
-        });
-        el.querySelectorAll('[data-jump-msg]').forEach(function (n) {
-          n.onclick = function () {
-            var sel = window.getSelection && window.getSelection();
-            if (sel && String(sel).length) return; // user is selecting text to copy, not clicking
-            var m = msgs[Number(n.getAttribute('data-jump-msg'))]; if (m) jumpToMsg(m);
-          };
-        });
-        el.querySelectorAll('[data-media]').forEach(function (btn) {
-          btn.onclick = function () {
-            var m = msgs[Number(btn.getAttribute('data-media'))]; if (!m) return;
-            var p;
-            if (m.blob instanceof Blob) p = Promise.resolve(m.blob);
-            else if (String(m.text || '').indexOf('data:') === 0) p = dataURLToBlob(m.text); // records from v6.2
-            else p = downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
-            p.then(openBlob).catch(function (e) { waInfo('Media unavailable (deleted or never downloaded): ' + e.message); });
-          };
-        });
-        el.querySelectorAll('[data-dl]').forEach(function (btn) {
-          btn.onclick = function () {
-            var m = msgs[Number(btn.getAttribute('data-dl'))]; if (!m) return;
-            var p;
-            if (m.blob instanceof Blob) p = Promise.resolve(m.blob);
-            else if (String(m.text || '').indexOf('data:') === 0) p = dataURLToBlob(m.text);
-            else p = downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
-            p.then(function (b) { saveBlob(b); }).catch(function (e) { waInfo('Media unavailable: ' + e.message); });
-          };
-        });
-        el.querySelectorAll('[data-copy]').forEach(function (btn) {
-          btn.onclick = function () {
-            var m = msgs[Number(btn.getAttribute('data-copy'))]; if (!m) return;
-            copyRecord(m, function () {
-              if (m.blob instanceof Blob) return Promise.resolve(m.blob);
-              if (String(m.text || '').indexOf('data:') === 0) return dataURLToBlob(m.text);
-              return downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
-            });
-          };
-        });
-        el.querySelectorAll('[data-del]').forEach(function (btn) {
-          btn.onclick = function () { var m = msgs[Number(btn.getAttribute('data-del'))]; if (m) waConfirm('Delete this entry?', function () { idb.del(m.id).then(renderHistory); }); };
-        });
+        return { msgs: order.map(function (i) { return msgs[i]; }), labels: order.map(function (i) { return labels[i]; }) };
+      });
+    });
+  }
+  var LINK = 'cursor:pointer;color:#8ab4f8;text-decoration:underline dotted';
+  function renderHistory() {
+    if (!panelEl || !hfLoaded) return;
+    var token = ++histToken;
+    filterRecords().then(function (r) {
+      if (!panelEl || token !== histToken) return; // a newer render superseded this one
+      var msgs = r.msgs, labels = r.labels;
+      window.__wasFiltered = msgs;
+      var shown = Math.min(msgs.length, histLimit);
+      var countEl = panelEl.querySelector('#was-count');
+      if (countEl) countEl.textContent = msgs.length + ' entries match' + (shown < msgs.length ? ' \u2014 showing newest ' + shown : '');
+      var ex = panelEl.querySelector('#was-export'), dl = panelEl.querySelector('#was-del-filtered');
+      if (ex) ex.textContent = 'Export filtered (' + msgs.length + ')';
+      if (dl) dl.textContent = 'Delete filtered (' + msgs.length + ')';
+      var html = msgs.length ? '' : 'No entries match. Only messages seen while the script runs are captured.';
+      msgs.slice(0, shown).forEach(function (m, i) {
+        var L = labels[i];
+        var ignored = isIgnored(m);
+        html += '<div class="was-row' + (ignored ? ' was-ign' : '') + '" style="border-top:1px solid #333;padding:6px 6px">' +
+          '<span style="float:right;margin-left:8px">' + (ignored ? '<span style="color:#ffd180;font-weight:600;margin-right:4px">ignored</span>' : '') +
+          '<span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
+          '<span style="cursor:pointer;color:#8ab4f8" data-rules="' + i + '" title="Capture / ignore rules for this chat">\u2699</span> ' +
+          (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-dl="' + i + '">download</span> ' : '') +
+          '<span style="cursor:pointer;color:#8ab4f8" data-copy="' + i + '">copy</span> ' +
+          '<span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span>' +
+          '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
+          (L.canOpen ? '<span style="' + LINK + '" data-jump-chat="' + i + '" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
+          (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
+          (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
+          (m.ts ? '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>' : '') +
+          '<div ' + (L.canOpen ? 'data-jump-msg="' + i + '" style="cursor:pointer" title="Jump to this message in WhatsApp"' : '') + '>';
+        (m.versions || []).forEach(function (v) { var vt = String(v.text || ''); if (vt.length > 300) vt = vt.slice(0, 300) + '...'; html += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(vt) + '</div>'; });
+        html += '</div></div>';
+      });
+      var el = panelEl.querySelector('#was-list');
+      if (!el) return;
+      el.innerHTML = html;
+      var more = panelEl.querySelector('#was-more');
+      if (more) {
+        more.textContent = '';
+        if (shown < msgs.length) {
+          var mb = document.createElement('button'); mb.textContent = 'Show ' + Math.min(200, msgs.length - shown) + ' more (' + (msgs.length - shown) + ' not shown)';
+          mb.style.cssText = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
+          mb.onclick = function () { histLimit += 200; renderHistory(); };
+          more.appendChild(mb);
+        }
+      }
+      var pick = function (n, attr) { return msgs[Number(n.getAttribute(attr))]; };
+      var mediaBlob = function (m) {
+        if (m.blob instanceof Blob) return Promise.resolve(m.blob);
+        if (String(m.text || '').indexOf('data:') === 0) return dataURLToBlob(m.text); // records from v6.2
+        return downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
+      };
+      el.querySelectorAll('[data-ignore]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-ignore'); if (m) toggleIgnore(m).then(renderHistory); };
+      });
+      el.querySelectorAll('[data-rules]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-rules'); if (!m) return; var key = recordKey(m); if (key) showChatOverride(key); else if (recordKind(m)) showKindOverride(recordKind(m)); else toast('This entry has no chat to attach rules to'); };
+      });
+      el.querySelectorAll('[data-jump-chat]').forEach(function (n) {
+        n.onclick = function () { var m = pick(n, 'data-jump-chat'); if (m) jumpToChat(m.chatId); };
+      });
+      el.querySelectorAll('[data-jump-msg]').forEach(function (n) {
+        n.onclick = function () {
+          var sel = window.getSelection && window.getSelection();
+          if (sel && String(sel).length) return; // user is selecting text to copy, not clicking
+          var m = pick(n, 'data-jump-msg'); if (m) jumpToMsg(m);
+        };
+      });
+      el.querySelectorAll('[data-media]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-media'); if (m) mediaBlob(m).then(openBlob).catch(function (e) { waInfo('Media unavailable (deleted or never downloaded): ' + e.message); }); };
+      });
+      el.querySelectorAll('[data-dl]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-dl'); if (m) mediaBlob(m).then(function (b) { saveBlob(b); }).catch(function (e) { waInfo('Media unavailable: ' + e.message); }); };
+      });
+      el.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-copy'); if (m) copyRecord(m, function () { return mediaBlob(m); }); };
+      });
+      el.querySelectorAll('[data-del]').forEach(function (btn) {
+        btn.onclick = function () { var m = pick(btn, 'data-del'); if (m) waConfirm('Delete this entry?', function () { idb.del(m.id).then(function () { return idb.delEventsFor([m.id]); }).then(renderHistory); }); };
       });
     });
   }
@@ -1330,7 +1542,7 @@
       // Store the Blob itself (IndexedDB supports Blobs). v6.2 stored a data URL cut at 2 MB, which corrupted larger files.
       var full = fullId(messageId) || messageId;
       var model = msgModel(full);
-      var rec = { id: 'media:' + full, chatId: chatId || '', type: b.type, waType: (model && model.type) || mimeToWaType(b.type), blob: b, ts: Date.now(), seenAt: nowISO(),
+      var rec = { id: 'media:' + full, chatId: (parseId(full) || {}).chat || chatId || '', type: b.type, waType: (model && model.type) || mimeToWaType(b.type), blob: b, ts: Date.now(), seenAt: nowISO(),
         versions: [{ text: 'media captured ' + b.type + ' ' + b.size + ' bytes', at: nowISO(), kind: 'media' }] };
       if (model) { rec.author = serialize(model.author || model.from); rec.pushname = msgPushname(model); }
       fillFromId(rec);
@@ -1507,7 +1719,9 @@
       '<div style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap"><input id="was-dp-jid" placeholder="Number or name@lid \u2192 profile photo" style="padding:4px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;flex:1;min-width:160px">' +
       '<button id="was-dp-view" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#128c4a;color:#fff;cursor:pointer">View photo</button>' +
       '<button id="was-dp-dl" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Download</button></div>' +
-      '<div style="border-top:1px solid #2a3942;margin:6px 0;padding-top:6px"><b>Statuses</b> <span id="was-st-sub" style="color:#8696a0"></span></div>' +
+      '<div style="border-top:1px solid #2a3942;margin:6px 0;padding-top:6px;display:flex;gap:8px;align-items:center"><b>Statuses</b> <span id="was-st-sub" style="color:#8696a0;flex:1"></span>' +
+        '<button id="was-st-rules" title="Capture / ignore rules for every status" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">\u2699 Rules for all statuses</button></div>' +
+      '<div id="was-st-kind" style="color:#8696a0;margin:0 0 4px"></div>' +
       '<div id="was-status-list">loading\u2026</div>';
     statusBox = overlay('wa-stealth-status', box, function () { statusBox = null; });
     shieldKeys(box);
@@ -1515,9 +1729,11 @@
     box.querySelector('#was-dp-view').onclick = function () { var j = normJid(jin.value); if (j) viewProfilePic(j); };
     box.querySelector('#was-dp-dl').onclick = function () { var j = normJid(jin.value); if (j) downloadProfilePic(j); };
     jin.addEventListener('keydown', function (e) { if (e.key === 'Enter') { var j = normJid(jin.value); if (j) viewProfilePic(j); } });
+    box.querySelector('#was-st-rules').onclick = function () { showKindOverride('status'); };
     renderStatusList(box);
   }
   function renderStatusList(box) {
+    var ks = box.querySelector('#was-st-kind'); if (ks) ks.textContent = 'All statuses: ' + (layerSummary(config.kinds.status) || 'follow global defaults');
     var cs = statusContacts();
     var sub = box.querySelector('#was-st-sub'); if (sub) sub.textContent = cs.length ? '(' + cs.length + ' contacts)' : '';
     var list = box.querySelector('#was-status-list'); if (!list) return;
@@ -1531,6 +1747,9 @@
         var h = document.createElement('div'); h.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:4px';
         var nm = document.createElement('b'); nm.style.cssText = 'flex:1'; nm.setAttribute('dir', 'auto'); nm.textContent = personText(c.jid) + (c.unread ? '  \u2022 ' + c.unread + ' new' : '');
         h.appendChild(nm);
+        var sum = layerSummary(config.overrides['status:' + c.jid]);
+        if (sum) { var tag = document.createElement('span'); tag.style.cssText = 'color:#ffd180;font-size:11px'; tag.textContent = sum; h.appendChild(tag); }
+        h.appendChild(uiBtn('\u2699', 'Capture / ignore rules for this contact\u2019s statuses', function () { showChatOverride('status:' + c.jid); }, '#2a3942'));
         h.appendChild(uiBtn('Profile photo', 'View this contact\u2019s profile photo', function () { viewProfilePic(c.jid); }));
         h.appendChild(uiBtn('\u2193', 'Download profile photo', function () { downloadProfilePic(c.jid); }, '#2a3942'));
         wrap.appendChild(h);
@@ -1540,9 +1759,9 @@
           lab.textContent = (it.media ? it.type : (it.text ? '\u201C' + String(it.text).slice(0, 90) + '\u201D' : it.type)) + (it.ts ? '  \u00b7 ' + fmt(it.ts) : '');
           row.appendChild(lab);
           if (it.media) {
-            row.appendChild(uiBtn('View', 'View/play without a receipt', function () { downloadBlob(it.id, c.jid).then(openBlob).catch(function (e) { toast('Status: ' + e.message); }); }));
-            row.appendChild(uiBtn('\u2193', 'Download', function () { downloadBlob(it.id, c.jid).then(function (b) { saveBlob(b); }).catch(function (e) { toast('Status: ' + e.message); }); }, '#2a3942'));
-            row.appendChild(uiBtn('\u29C9', 'Copy to clipboard', function () { downloadBlob(it.id, c.jid).then(copyBlobToClipboard).then(function () { toast('Copied to clipboard'); }).catch(function (e) { toast(e && e.message === 'UNSUPPORTED' ? 'This type can\u2019t be copied \u2014 use Download' : ('Copy: ' + (e && e.message || e))); }); }, '#2a3942'));
+            row.appendChild(uiBtn('View', 'View/play without a receipt', function () { downloadBlob(it.id, STATUS_JID).then(openBlob).catch(function (e) { toast('Status: ' + e.message); }); }));
+            row.appendChild(uiBtn('\u2193', 'Download', function () { downloadBlob(it.id, STATUS_JID).then(function (b) { saveBlob(b); }).catch(function (e) { toast('Status: ' + e.message); }); }, '#2a3942'));
+            row.appendChild(uiBtn('\u29C9', 'Copy to clipboard', function () { downloadBlob(it.id, STATUS_JID).then(copyBlobToClipboard).then(function () { toast('Copied to clipboard'); }).catch(function (e) { toast(e && e.message === 'UNSUPPORTED' ? 'This type can\u2019t be copied \u2014 use Download' : ('Copy: ' + (e && e.message || e))); }); }, '#2a3942'));
           } else if (it.text) {
             row.appendChild(uiBtn('\u29C9 Copy', 'Copy text', function () { copyText(String(it.text)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }, '#2a3942'));
           }
@@ -1553,30 +1772,48 @@
     });
   }
 
-  // ---------- Settings panel: retention, size caps, per-chat capture, config import/export ----------
-  var CAT_LABELS = { text: 'Text', image: 'Images', video: 'Video', voice: 'Voice', document: 'Docs', sticker: 'Stickers', status: 'Status', channel: 'Channels' };
+  // ---------- Settings: retention, size caps, capture + ignore rules (global -> kind -> chat/contact), config import/export ----------
+  var CAT_LABELS = { text: 'Text', image: 'Images', video: 'Video', voice: 'Voice', document: 'Docs', sticker: 'Stickers' };
+  var CONFIG_FORMAT = 2; // 1 = pre-6.9 (status/channel as capture categories, separate ignore list)
   function exportConfig() {
-    var data = { app: 'wa-stealth-config', version: 1, exportedAt: nowISO(), config: config };
+    var data = { app: 'wa-stealth-config', version: CONFIG_FORMAT, scriptVersion: VERSION, exportedAt: nowISO(), config: config };
     saveBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'was-config-' + Date.now() + '.json');
     toast('Config exported');
   }
-  function importConfig(file) {
-    return file.text().then(function (txt) {
-      var d = JSON.parse(txt);
-      config = normalizeConfig(d && d.config ? d.config : d);
-      return saveConfig();
-    });
+  // Accepts a config export (v1 or v2), a bare config object, or a File of either. Rejects history/cache files.
+  function parseConfigInput(d) {
+    if (typeof d === 'string') d = JSON.parse(d);
+    if (!d || typeof d !== 'object') throw new Error('not a WAS config file');
+    if (d.app === 'wa-stealth' || Array.isArray(d.messages)) throw new Error('this is a history/cache export - use Import cache');
+    if (d.app && d.app !== 'wa-stealth-config') throw new Error('not a WAS config file (app: ' + d.app + ')');
+    var c = d.config || d;
+    if (!c.global && !c.overrides && !c.kinds) throw new Error('not a WAS config file (no global/kinds/overrides)');
+    return normalizeConfig(c);
   }
-  // Reset: wipe stored SETTINGS only (config, theme, debug flag, badge/panel/debug positions, snippets, ignore list,
+  function importConfig(fileOrObj) {
+    var read = (fileOrObj && typeof fileOrObj.text === 'function') ? fileOrObj.text() : Promise.resolve(fileOrObj);
+    return read.then(function (d) { config = parseConfigInput(d); return saveConfig(); }).then(function () { configChanged(true); return config; });
+  }
+  // After any rule change: persist, and refresh what depends on it (history list "ignored", retention).
+  function configChanged(quiet) {
+    var p = saveConfig();
+    if (!quiet) toast('Saved');
+    if (panelEl) renderHistory();
+    return p;
+  }
+  // Reset: wipe stored SETTINGS only (config, theme, debug flag, badge/panel/debug positions, snippets, history filters,
   // logs, maintenance flags) - captured history/media is kept.
   function resetSettings() {
     return tx('settings', 'readwrite', function (s) { return s.clear(); }).then(function () {
       config = normalizeConfig(null);
+      hf = defaultFilters(); hfLoaded = true;
       state.theme = 'light'; applyTheme('light');
       state.badge = true; state.debug = false; hideDebug();
+      dbg.snippets = [];
       infoCache = {};
       if (badgeEl) { badgeEl.style.left = '12px'; badgeEl.style.top = '38%'; }
       updateBadge();
+      if (panelEl) { showPanel(); showPanel(); }
       log('settings reset (history kept)');
     });
   }
@@ -1590,74 +1827,139 @@
   }
   // Cache backup = all captured messages + media + events, WITHOUT any settings. Import merges (never deletes current cache).
   function exportCache() { return Promise.all([idb.all(), idb.events()]).then(function (r) { return exportRecords(r[0] || [], r[1] || [], 'cache'); }); }
-  // Per-chat override editor, openable straight from a chat (header button) without going into full Settings.
-  function showChatOverride(jid) {
-    if (!jid) { toast('Open a chat first'); return; }
-    resolveInfo(jid).then(function () {
-      var box = document.createElement('div'); box.className = 'was-root';
-      box.style.cssText = 'background:#0b141a;color:#e9edef;width:460px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
-      box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDE0E</span><b style="flex:1">WAS capture for this chat</b></div><div id="was-ov-body" style="padding:12px"></div>';
-      overlay('wa-stealth-chatovr', box); shieldKeys(box);
-      renderOverrideBody(box.querySelector('#was-ov-body'), jid);
-    });
+
+  // ----- Layer editor -----
+  // A target is { kind: 'dm'|'group'|'status'|'channel' } (defaults for that kind) or { key: '<jid>' | 'status:<jid>' }.
+  function keyLabel(key) {
+    key = String(key || '');
+    if (key.indexOf('status:') === 0) return 'Status \u00b7 ' + personText(key.slice(7));
+    if (key === STATUS_JID) return 'All statuses';
+    var k = jidKind(key);
+    if (k === 'group') return (infoOf(key).name || 'Group ' + iso(jidUser(key)));
+    if (k === 'channel') return 'Channel \u00b7 ' + (infoOf(key).name || iso(jidUser(key)));
+    return personText(key);
   }
-  function renderOverrideBody(body, jid) {
-    var S = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
-    var B = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
-    var persist = function () { saveConfig(); toast('Saved'); };
-    body.innerHTML = '';
-    var name = document.createElement('div'); name.style.cssText = 'margin-bottom:10px;font-weight:600'; name.setAttribute('dir', 'auto'); name.textContent = personText(jid); body.appendChild(name);
-    var mt = document.createElement('label'); mt.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin-bottom:10px';
-    var mcb = document.createElement('input'); mcb.type = 'checkbox'; mcb.checked = !!config.overrides[jid]; mcb.style.marginTop = '2px';
-    mcb.onchange = function () { if (mcb.checked) { if (!config.overrides[jid]) config.overrides[jid] = {}; } else { delete config.overrides[jid]; } persist(); renderOverrideBody(body, jid); };
-    mt.appendChild(mcb); mt.appendChild(document.createTextNode(' Use custom settings for this chat (otherwise it follows your global defaults)')); body.appendChild(mt);
-    if (!config.overrides[jid]) {
-      var hint = document.createElement('div'); hint.style.cssText = 'color:#8696a0'; hint.textContent = 'This chat currently uses your global WAS settings.'; body.appendChild(hint);
-    } else {
-      var o = config.overrides[jid];
-      var dis = document.createElement('label'); dis.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#ffb3ba';
-      var dcb = document.createElement('input'); dcb.type = 'checkbox'; dcb.checked = !!o.disabled; dcb.onchange = function () { o.disabled = dcb.checked; persist(); }; dis.appendChild(dcb); dis.appendChild(document.createTextNode(' Record nothing from this chat')); body.appendChild(dis);
-      function numRow(label, val, onSet) {
+  function resolveKey(key) { key = String(key || ''); return resolveInfo(key.indexOf('status:') === 0 ? key.slice(7) : key); }
+  function targetLabel(t) { return t.kind ? 'All ' + KIND_PLURAL[t.kind] : keyLabel(t.key); }
+  function targetLayer(t, create) {
+    if (t.kind) return config.kinds[t.kind];
+    if (!config.overrides[t.key] && create) config.overrides[t.key] = {};
+    return config.overrides[t.key] || null;
+  }
+  function parentCfg(t) { return t.kind ? globalCfg() : kindCfg(jidKind(t.key)); }
+  function parentName(t) { return t.kind ? 'global' : (jidKind(t.key) ? 'all ' + KIND_PLURAL[jidKind(t.key)] : 'global'); }
+  function layerSummary(o) {
+    if (!o) return '';
+    var bits = [];
+    if (o.disabled === true) bits.push('record nothing'); else if (o.disabled === false) bits.push('records');
+    if (o.ignored === true) bits.push('ignored'); else if (o.ignored === false) bits.push('not ignored');
+    if (o.retentionDays != null) bits.push('keep ' + (o.retentionDays ? o.retentionDays + 'd' : 'forever'));
+    if (o.maxMediaMB != null) bits.push('max ' + (o.maxMediaMB ? o.maxMediaMB + ' MB' : 'unlimited'));
+    if (o.capture) { var off = CATS.filter(function (k) { return o.capture[k] === false; }); if (off.length) bits.push('no ' + off.map(function (k) { return CAT_LABELS[k].toLowerCase(); }).join('/')); }
+    return bits.join(' \u00b7 ');
+  }
+  var UI_S = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
+  var UI_B = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
+  function renderLayerEditor(body, t, opts) {
+    opts = opts || {};
+    body.textContent = '';
+    var o = targetLayer(t, false), inh = parentCfg(t), pn = parentName(t);
+    var rerender = function () { renderLayerEditor(body, t, opts); if (opts.onChange) opts.onChange(); };
+    var save = function (redraw) { if (t.key) pruneOverride(t.key); configChanged(); if (redraw) rerender(); };
+    if (t.key) {
+      var mt = document.createElement('label'); mt.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin-bottom:8px';
+      var mcb = document.createElement('input'); mcb.type = 'checkbox'; mcb.checked = !!o; mcb.style.marginTop = '2px';
+      mcb.onchange = function () { if (mcb.checked) targetLayer(t, true); else delete config.overrides[t.key]; configChanged(); rerender(); };
+      mt.appendChild(mcb); mt.appendChild(document.createTextNode(' Custom rules for this ' + (jidKind(t.key) === 'status' ? 'contact\u2019s statuses' : 'chat') + ' (otherwise it follows ' + pn + ')'));
+      body.appendChild(mt);
+      if (!o) { var hint = document.createElement('div'); hint.style.cssText = 'color:#8696a0'; hint.textContent = 'Currently follows ' + pn + ': ' + (layerSummary(effSummaryLayer(inh)) || 'records everything'); body.appendChild(hint); }
+    }
+    if (o || t.kind) {
+      if (!o) o = targetLayer(t, true);
+      var tri = function (label, field, onTxt, offTxt, onVal, color) {
+        var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0' + (color ? ';color:' + color : '');
+        var sp = document.createElement('span'); sp.style.cssText = 'flex:1'; sp.textContent = label;
+        var sel = document.createElement('select'); sel.style.cssText = UI_S;
+        var inhOn = inh[field] === onVal;
+        [['', 'Inherit (' + (inhOn ? onTxt : offTxt) + ')'], ['on', onTxt], ['off', offTxt]].forEach(function (p) { var op = document.createElement('option'); op.value = p[0]; op.textContent = p[1]; sel.appendChild(op); });
+        sel.value = o[field] == null ? '' : (o[field] === onVal ? 'on' : 'off');
+        sel.onchange = function () { if (sel.value === '') delete o[field]; else o[field] = sel.value === 'on' ? onVal : !onVal; save(true); };
+        row.appendChild(sp); row.appendChild(sel); return row;
+      };
+      body.appendChild(tri('Recording', 'disabled', 'Record nothing', 'Record', true, '#ffb3ba'));
+      body.appendChild(tri('History list', 'ignored', 'Ignored (hidden unless shown)', 'Shown', true, '#ffd180'));
+      var num = function (label, field, unitZero) {
         var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0';
         var sp = document.createElement('span'); sp.style.cssText = 'flex:1;color:#8696a0'; sp.textContent = label;
-        var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.placeholder = 'inherit'; inp.value = (val === 0 || val) ? val : ''; inp.style.cssText = S + ';width:90px';
-        inp.oninput = function () { onSet(inp.value === '' ? undefined : Math.max(0, +inp.value || 0)); }; row.appendChild(sp); row.appendChild(inp); return row;
-      }
-      body.appendChild(numRow('Keep history for (days)', o.retentionDays, function (v) { if (v === undefined) delete o.retentionDays; else o.retentionDays = v; persist(); }));
-      body.appendChild(numRow('Max attachment (MB)', o.maxMediaMB, function (v) { if (v === undefined) delete o.maxMediaMB; else o.maxMediaMB = v; persist(); }));
-      var cl = document.createElement('div'); cl.style.cssText = 'color:#8696a0;margin:6px 0 2px'; cl.textContent = 'Record these:'; body.appendChild(cl);
-      var grid = document.createElement('div'); grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px'; var ec = effCfg(jid).capture;
-      CATS.forEach(function (k) { var l = document.createElement('label'); l.style.cssText = 'display:flex;align-items:center;gap:6px'; var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = ec[k] !== false; cb.onchange = function () { if (!o.capture) o.capture = {}; o.capture[k] = cb.checked; persist(); }; l.appendChild(cb); l.appendChild(document.createTextNode(CAT_LABELS[k])); grid.appendChild(l); }); body.appendChild(grid);
+        var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.style.cssText = UI_S + ';width:140px';
+        inp.placeholder = 'inherit (' + (inh[field] ? inh[field] : unitZero) + ')';
+        inp.value = o[field] != null ? o[field] : '';
+        inp.onchange = function () { if (inp.value === '') delete o[field]; else o[field] = Math.max(0, +inp.value || 0); save(false); };
+        row.appendChild(sp); row.appendChild(inp); return row;
+      };
+      body.appendChild(num('Keep history for (days, 0 = forever)', 'retentionDays', 'forever'));
+      body.appendChild(num('Max attachment to store (MB, 0 = unlimited)', 'maxMediaMB', 'unlimited'));
+      var cl = document.createElement('div'); cl.style.cssText = 'color:#8696a0;margin:6px 0 2px;display:flex;gap:8px'; cl.appendChild(document.createTextNode('Record these (bold = set here, others follow ' + pn + '):'));
+      if (o.capture) { var rs = document.createElement('span'); rs.textContent = '\u21BA inherit all'; rs.style.cssText = 'cursor:pointer;color:#8ab4f8'; rs.onclick = function () { delete o.capture; save(true); }; cl.appendChild(rs); }
+      body.appendChild(cl);
+      var grid = document.createElement('div'); grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:4px';
+      CATS.forEach(function (k) {
+        var explicit = !!(o.capture && o.capture[k] != null);
+        var l = document.createElement('label'); l.style.cssText = 'display:flex;align-items:center;gap:6px' + (explicit ? ';font-weight:700' : ';color:#8696a0');
+        var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = explicit ? o.capture[k] : inh.capture[k] !== false;
+        cb.onchange = function () { o.capture = o.capture || {}; if (cb.checked === (inh.capture[k] !== false)) delete o.capture[k]; else o.capture[k] = cb.checked; if (!Object.keys(o.capture).length) delete o.capture; save(true); };
+        l.appendChild(cb); l.appendChild(document.createTextNode(CAT_LABELS[k])); grid.appendChild(l);
+      });
+      body.appendChild(grid);
     }
-    var open = document.createElement('button'); open.textContent = 'Open full WAS settings \u2192'; open.style.cssText = B + ';margin-top:12px'; open.onclick = function () { var m = document.getElementById('wa-stealth-chatovr'); if (m && m.__close) m.__close(); showSettingsPanel(); }; body.appendChild(open);
+    var links = document.createElement('div'); links.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:10px';
+    var mk = function (label, fn, extra) { var b = document.createElement('button'); b.textContent = label; b.style.cssText = UI_B + (extra || ''); b.onclick = fn; links.appendChild(b); };
+    if (t.kind && Object.keys(config.kinds[t.kind]).length) mk('Reset to global', function () { config.kinds[t.kind] = {}; configChanged(); rerender(); }, ';background:#5a1f26;color:#ffb3ba');
+    if (opts.parentLinks !== false && t.key && jidKind(t.key)) mk('Rules for all ' + KIND_PLURAL[jidKind(t.key)] + ' \u2192', function () { if (opts.close) opts.close(); showKindOverride(jidKind(t.key)); });
+    if (opts.parentLinks !== false) mk('All WAS settings \u2192', function () { if (opts.close) opts.close(); showSettingsPanel(); });
+    if (links.childNodes.length) body.appendChild(links);
   }
+  // Effective config shown as a pseudo-layer, for the "currently follows" hint.
+  function effSummaryLayer(e) { var o = {}; if (e.disabled) o.disabled = true; if (e.ignored) o.ignored = true; if (e.retentionDays) o.retentionDays = e.retentionDays; if (e.maxMediaMB) o.maxMediaMB = e.maxMediaMB; var off = {}; CATS.forEach(function (k) { if (e.capture[k] === false) off[k] = false; }); if (Object.keys(off).length) o.capture = off; return o; }
+  function layerPopup(id, t) {
+    var p = t.key ? resolveKey(t.key) : Promise.resolve();
+    return p.then(function () {
+      var box = document.createElement('div'); box.className = 'was-root';
+      box.style.cssText = 'background:#0b141a;color:#e9edef;width:480px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+      box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDE0E</span><b style="flex:1" dir="auto"></b></div><div style="padding:12px"></div>';
+      box.querySelector('b').textContent = 'WAS rules \u2014 ' + targetLabel(t);
+      var w = overlay(id, box); shieldKeys(box);
+      renderLayerEditor(box.lastChild, t, { close: function () { if (w.__close) w.__close(); } });
+      return w;
+    });
+  }
+  // Rules for one chat or one status contact ('status:<jid>'), openable from a chat header, the history list or the status UI.
+  function showChatOverride(key) {
+    if (!key) { toast('Open a chat first'); return; }
+    if (key === STATUS_JID) return showKindOverride('status');
+    return layerPopup('wa-stealth-chatovr', { key: key });
+  }
+  function showKindOverride(kind) { if (KINDS.indexOf(kind) < 0) return; return layerPopup('wa-stealth-kindovr', { kind: kind }); }
+
   function showSettingsPanel() {
     var box = document.createElement('div');
     box.className = 'was-root';
-    box.style.cssText = 'background:#0b141a;color:#e9edef;width:580px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;font:12px system-ui;border:1px solid #2a3942';
+    box.style.cssText = 'background:#0b141a;color:#e9edef;width:600px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;font:12px system-ui;border:1px solid #2a3942';
     box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b style="flex:1">\u2699 WAS settings <span style="color:#667;font-weight:400">v' + VERSION + '</span></b></div><div id="was-set-body" style="padding:12px"></div>';
     overlay('wa-stealth-settings', box);
     shieldKeys(box);
     renderSettings(box.querySelector('#was-set-body'));
   }
   function renderSettings(body) {
-    var S = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
-    var B = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
-    var persist = function () { saveConfig(); toast('Settings saved'); };
-    function sec(t) { var d = document.createElement('div'); d.style.cssText = 'margin:0 0 14px'; var h = document.createElement('div'); h.style.cssText = 'font-weight:700;color:#aebac1;margin:6px 0;padding-bottom:4px;border-bottom:1px solid #2a3942'; h.textContent = t; d.appendChild(h); return d; }
+    var S = UI_S, B = UI_B;
+    var persist = function () { configChanged(true); toast('Settings saved'); };
+    function sec(t, note) { var d = document.createElement('div'); d.style.cssText = 'margin:0 0 14px'; var h = document.createElement('div'); h.style.cssText = 'font-weight:700;color:#aebac1;margin:6px 0;padding-bottom:4px;border-bottom:1px solid #2a3942'; h.textContent = t; d.appendChild(h); if (note) { var n = document.createElement('div'); n.style.cssText = 'color:#8696a0;margin-bottom:6px'; n.textContent = note; d.appendChild(n); } return d; }
     function btn(t, fn, extra) { var b = document.createElement('button'); b.textContent = t; b.style.cssText = B + (extra || ''); b.onclick = fn; return b; }
     function numField(label, val, onSet) {
       var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0';
       var sp = document.createElement('span'); sp.style.cssText = 'flex:1;color:#d1d7db'; sp.textContent = label;
       var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.value = (val === 0 || val) ? val : ''; inp.style.cssText = S + ';width:90px';
-      inp.oninput = function () { onSet(inp.value === '' ? 0 : Math.max(0, +inp.value || 0)); };
-      row.appendChild(sp); row.appendChild(inp); return row;
-    }
-    function ovNumField(label, val, onSet) { // override: empty = inherit
-      var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0';
-      var sp = document.createElement('span'); sp.style.cssText = 'flex:1;color:#8696a0'; sp.textContent = label;
-      var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.placeholder = 'inherit'; inp.value = (val === 0 || val) ? val : ''; inp.style.cssText = S + ';width:90px';
-      inp.oninput = function () { onSet(inp.value === '' ? undefined : Math.max(0, +inp.value || 0)); };
+      inp.onchange = function () { onSet(inp.value === '' ? 0 : Math.max(0, +inp.value || 0)); };
       row.appendChild(sp); row.appendChild(inp); return row;
     }
     function capGrid(getVal, onToggle) {
@@ -1669,6 +1971,18 @@
         l.appendChild(cb); l.appendChild(document.createTextNode(CAT_LABELS[k])); g.appendChild(l);
       });
       return g;
+    }
+    function collapsible(title, sub, open, fill) {
+      var card = document.createElement('div'); card.style.cssText = 'border:1px solid #2a3942;border-radius:8px;margin:6px 0;background:#111b21';
+      var h = document.createElement('div'); h.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px;cursor:pointer';
+      var ar = document.createElement('span'); ar.textContent = open ? '\u25BE' : '\u25B8';
+      var nm = document.createElement('b'); nm.setAttribute('dir', 'auto'); nm.textContent = title;
+      var sb = document.createElement('span'); sb.style.cssText = 'flex:1;color:#8696a0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; sb.textContent = sub || '';
+      h.appendChild(ar); h.appendChild(nm); h.appendChild(sb);
+      var inner = document.createElement('div'); inner.style.cssText = 'padding:0 8px 8px;display:' + (open ? 'block' : 'none');
+      h.onclick = function (e) { if (e.target.tagName === 'BUTTON') return; var on = inner.style.display === 'none'; inner.style.display = on ? 'block' : 'none'; ar.textContent = on ? '\u25BE' : '\u25B8'; if (on && !inner.__filled) { inner.__filled = true; fill(inner, h, sb); } };
+      if (open) { inner.__filled = true; fill(inner, h, sb); }
+      card.appendChild(h); card.appendChild(inner); return card;
     }
     body.innerHTML = '';
     // Appearance
@@ -1689,57 +2003,73 @@
     mark();
     trow.appendChild(tl); trow.appendChild(light); trow.appendChild(dark); ap.appendChild(trow); body.appendChild(ap);
     // Global
-    var g = config.global, gs = sec('Global defaults');
+    var g = config.global, gs = sec('Global defaults', 'Apply everywhere unless a chat kind or a single chat says otherwise.');
     gs.appendChild(numField('Keep history for (days, 0 = forever)', g.retentionDays, function (v) { g.retentionDays = v; persist(); pruneRetention(); }));
     gs.appendChild(numField('Max attachment to store (MB, 0 = unlimited)', g.maxMediaMB, function (v) { g.maxMediaMB = v; persist(); }));
     var cl = document.createElement('div'); cl.style.cssText = 'color:#8696a0;margin-top:6px'; cl.textContent = 'Record these (unchecked = don\u2019t keep in history):'; gs.appendChild(cl);
     gs.appendChild(capGrid(function (k) { return g.capture[k]; }, function (k, v) { g.capture[k] = v; persist(); }));
     body.appendChild(gs);
+    // Kind defaults
+    var ks = sec('Defaults by chat kind', 'Override the global defaults for every DM, group, status or channel. A single chat or status contact can still override these.');
+    KINDS.forEach(function (k) {
+      ks.appendChild(collapsible(KIND_LABELS[k], layerSummary(config.kinds[k]) || 'follows global', false, function (inner, h, sb) {
+        renderLayerEditor(inner, { kind: k }, { parentLinks: false, onChange: function () { sb.textContent = layerSummary(config.kinds[k]) || 'follows global'; } });
+      }));
+    });
+    body.appendChild(ks);
     // Config IO
     var io = document.createElement('div'); io.style.cssText = 'display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap';
     io.appendChild(btn('Export config', exportConfig));
     var fin = document.createElement('input'); fin.type = 'file'; fin.accept = '.json,application/json'; fin.style.display = 'none';
-    fin.onchange = function () { var f = fin.files[0]; fin.value = ''; if (f) importConfig(f).then(function () { toast('Config imported'); renderSettings(body); }).catch(function (e) { toast('Import failed: ' + e.message); }); };
+    fin.onchange = function () { var f = fin.files[0]; fin.value = ''; if (f) importConfig(f).then(function () { toast('Config imported'); renderSettings(body); }).catch(function (e) { waInfo('Config import failed: ' + e.message); }); };
     io.appendChild(btn('Import config', function () { fin.click(); })); io.appendChild(fin);
     body.appendChild(io);
     // Overrides
-    var os = sec('Per-chat overrides (person, group, channel)');
+    var os = sec('Single chats & status contacts', 'Rules for one DM, group, channel, or one contact\u2019s statuses. Ignoring an entry in the history list also lands here.');
     var add = document.createElement('div'); add.style.cssText = 'display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap';
+    var akind = document.createElement('select'); akind.style.cssText = S;
+    [['chat', 'Chat'], ['status', 'Statuses of']].forEach(function (p) { var op = document.createElement('option'); op.value = p[0]; op.textContent = p[1]; akind.appendChild(op); });
     var ain = document.createElement('input'); ain.placeholder = 'Number, or paste a group / @lid / @newsletter id'; ain.style.cssText = S + ';flex:1;min-width:180px';
-    add.appendChild(ain);
-    add.appendChild(btn('Add', function () { var j = normJid(ain.value); if (!j) return; if (!config.overrides[j]) config.overrides[j] = {}; ain.value = ''; persist(); renderSettings(body); }));
+    akind.onchange = function () { ain.placeholder = akind.value === 'status' ? 'Contact number or @lid id' : 'Number, or paste a group / @lid / @newsletter id'; };
+    add.appendChild(akind); add.appendChild(ain);
+    add.appendChild(btn('Add', function () {
+      var j = normJid(ain.value); if (!j) return;
+      if (akind.value === 'status') { if (jidKind(j) !== 'dm') return toast('Statuses belong to a contact - enter a number or @lid id'); j = 'status:' + j; }
+      if (!config.overrides[j]) config.overrides[j] = {};
+      ain.value = ''; persist(); renderSettings(body);
+    }));
     os.appendChild(add);
-    var jids = Object.keys(config.overrides);
-    if (!jids.length) { var e = document.createElement('div'); e.style.cssText = 'color:#8696a0'; e.textContent = 'None yet. Add a chat above to give it its own retention, size cap, or capture rules.'; os.appendChild(e); }
+    var keys = Object.keys(config.overrides);
+    if (!keys.length) { var e = document.createElement('div'); e.style.cssText = 'color:#8696a0'; e.textContent = 'None yet. Add one above, use \u2699 in a chat header, the history list, or the Statuses panel.'; os.appendChild(e); }
     body.appendChild(os);
-    Promise.all(jids.map(resolveInfo)).then(function () {
-      jids.forEach(function (j) {
-        var o = config.overrides[j]; if (!o) return;
-        var card = document.createElement('div'); card.style.cssText = 'border:1px solid #2a3942;border-radius:8px;padding:8px;margin:6px 0;background:#111b21';
-        var h = document.createElement('div'); h.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:4px';
-        var nm = document.createElement('b'); nm.style.cssText = 'flex:1'; nm.setAttribute('dir', 'auto'); nm.textContent = personText(j);
-        var dis = document.createElement('label'); dis.style.cssText = 'color:#ffb3ba'; var dcb = document.createElement('input'); dcb.type = 'checkbox'; dcb.checked = !!o.disabled; dcb.onchange = function () { o.disabled = dcb.checked; persist(); }; dis.appendChild(dcb); dis.appendChild(document.createTextNode(' record nothing'));
-        var rm = btn('Remove', function () { delete config.overrides[j]; persist(); renderSettings(body); }, ';background:#5a1f26;color:#ffb3ba');
-        h.appendChild(nm); h.appendChild(dis); h.appendChild(rm); card.appendChild(h);
-        card.appendChild(ovNumField('Keep for (days)', o.retentionDays, function (v) { if (v === undefined) delete o.retentionDays; else o.retentionDays = v; persist(); }));
-        card.appendChild(ovNumField('Max attachment (MB)', o.maxMediaMB, function (v) { if (v === undefined) delete o.maxMediaMB; else o.maxMediaMB = v; persist(); }));
-        var ec = effCfg(j).capture;
-        card.appendChild(capGrid(function (k) { return ec[k]; }, function (k, v) { if (!o.capture) o.capture = {}; o.capture[k] = v; persist(); }));
+    Promise.all(keys.map(resolveKey)).then(function () {
+      var order = { dm: 0, group: 1, status: 2, channel: 3 };
+      keys.sort(function (a, b) { return (order[jidKind(a)] - order[jidKind(b)]) || keyLabel(a).localeCompare(keyLabel(b)); });
+      keys.forEach(function (key) {
+        if (!config.overrides[key]) return;
+        var card = collapsible(keyLabel(key), (KIND_LABELS[jidKind(key)] || '') + (layerSummary(config.overrides[key]) ? ' \u00b7 ' + layerSummary(config.overrides[key]) : ' \u00b7 no changes'), false, function (inner, h, sb) {
+          renderLayerEditor(inner, { key: key }, { parentLinks: false, onChange: function () {
+            if (!config.overrides[key]) { card.remove(); return; }
+            sb.textContent = (KIND_LABELS[jidKind(key)] || '') + (layerSummary(config.overrides[key]) ? ' \u00b7 ' + layerSummary(config.overrides[key]) : ' \u00b7 no changes');
+          } });
+        });
+        var rm = btn('Remove', function (ev) { ev.stopPropagation(); delete config.overrides[key]; persist(); card.remove(); }, ';background:#5a1f26;color:#ffb3ba;padding:3px 8px');
+        card.firstChild.appendChild(rm);
         os.appendChild(card);
       });
     });
     // Backup & reset
     var bz = sec('Backup & reset');
-    var cacheNote = document.createElement('div'); cacheNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; cacheNote.textContent = 'Cache = captured messages, voice, media and attachments (no settings). Import merges and never deletes your current cache.'; bz.appendChild(cacheNote);
+    var cacheNote = document.createElement('div'); cacheNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; cacheNote.textContent = 'Cache = captured messages, voice, media, attachments and edit/delete events (no settings). Import merges and never deletes your current cache.'; bz.appendChild(cacheNote);
     var cacheRow = document.createElement('div'); cacheRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px';
-    cacheRow.appendChild(btn('Export cache', function () { exportCache(); }));
+    cacheRow.appendChild(btn('Export cache', function () { exportCache().then(function (d) { toast('Exported ' + d.messages.length + ' cache entries'); }); }));
     var cfin = document.createElement('input'); cfin.type = 'file'; cfin.accept = '.json,application/json'; cfin.style.display = 'none';
-    cfin.onchange = function () { var f = cfin.files[0]; cfin.value = ''; if (f) window.waStealth.importHistory(f).then(function (n) { toast('Imported ' + n + ' cache entries'); }).catch(function (e) { toast('Import failed: ' + e.message); }); };
+    cfin.onchange = function () { var f = cfin.files[0]; cfin.value = ''; if (f) importHistory(f).then(function (r) { waInfo('Cache import done: ' + r.summary + '.'); if (panelEl) renderHistory(); }).catch(function (e) { waInfo('Cache import failed: ' + e.message); }); };
     cacheRow.appendChild(btn('Import cache', function () { cfin.click(); })); cacheRow.appendChild(cfin);
     bz.appendChild(cacheRow);
-    var resetNote = document.createElement('div'); resetNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; resetNote.textContent = 'Reset = clear WAS settings (globals, overrides, theme, positions, snippets, logs). History/cache is kept. Full reset wipes everything.'; bz.appendChild(resetNote);
+    var resetNote = document.createElement('div'); resetNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; resetNote.textContent = 'Reset = clear WAS settings (globals, kind defaults, chat rules incl. ignored, theme, positions, filters, snippets, logs). History/cache is kept. Full reset wipes everything.'; bz.appendChild(resetNote);
     var dzr = document.createElement('div'); dzr.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
-    dzr.appendChild(btn('Reset settings', function () { waConfirm('Reset all WAS settings to defaults?\n\nThis clears globals, per-chat overrides, theme, positions, snippets and logs. Your captured history and media are KEPT.', function () { resetSettings().then(function () { renderSettings(body); }); }); }, ';background:#5a1f26;color:#ffb3ba'));
+    dzr.appendChild(btn('Reset settings', function () { waConfirm('Reset all WAS settings to defaults?\n\nThis clears global and kind defaults, chat / status rules (including ignored), theme, positions, filters, snippets and logs. Your captured history and media are KEPT.', function () { resetSettings().then(function () { renderSettings(body); }); }); }, ';background:#5a1f26;color:#ffb3ba'));
     dzr.appendChild(btn('Full reset (wipe everything)', function () { waConfirm('FULL RESET \u2014 delete EVERYTHING WAS has stored?\n\nThis permanently deletes all captured history, voice, media and attachments AND all settings, then reloads the page. This cannot be undone.', function () { fullReset(); }); }, ';background:#5a1f26;color:#ffb3ba'));
     bz.appendChild(dzr);
     body.appendChild(bz);
@@ -1889,7 +2219,39 @@
         sdl.addEventListener('click', function (e) { e.stopPropagation(); e.preventDefault(); downloadCurrentStatus(); });
         sbar.insertBefore(sdl, sbar.firstChild);
       }
+      if (sbar && !sbar.querySelector('[data-was-strules]')) {
+        var srl = document.createElement('button'); srl.setAttribute('data-was-strules', '1');
+        srl.textContent = '\uD83D\uDE0E \u2699'; srl.title = 'WAS capture / ignore rules for this contact\u2019s statuses';
+        srl.style.cssText = 'background:#2a3942;color:#fff;border:0;padding:4px 10px;border-radius:8px;cursor:pointer;font:12px system-ui;margin-right:6px;white-space:nowrap;flex:none';
+        srl.addEventListener('click', function (e) {
+          e.stopPropagation(); e.preventDefault();
+          currentStatusJid().then(function (j) {
+            if (j) showChatOverride('status:' + j);
+            else { toast('Couldn\u2019t tell whose status this is \u2014 pick the contact here'); showStatusPanel(); }
+          });
+        });
+        var after = sbar.querySelector('[data-was-stdl]');
+        sbar.insertBefore(srl, after ? after.nextSibling : sbar.firstChild);
+      }
     } catch (e) {}
+  }
+  // Whose status is open in WhatsApp's viewer: match the viewer header's name against contacts that have statuses.
+  function currentStatusJid() {
+    var cs = statusContacts(); if (!cs.length) return Promise.resolve('');
+    var bar = statusControlBar(), limit = bar ? bar.getBoundingClientRect().bottom + 80 : 200;
+    var texts = {};
+    [].forEach.call(document.querySelectorAll('[title], span[dir="auto"], div[dir="auto"]'), function (e) {
+      if (isOurs(e)) return;
+      var r = e.getBoundingClientRect(); if (!r.width || r.top > limit || r.bottom < 0) return;
+      [e.getAttribute('title'), e.textContent].forEach(function (t) { t = String(t || '').replace(/[\u2066-\u2069\u200e\u200f]/g, '').trim(); if (t && t.length < 80) texts[t.toLowerCase()] = 1; });
+    });
+    return Promise.all(cs.map(function (c) { return resolveInfo(c.jid); })).then(function () {
+      var hits = cs.filter(function (c) {
+        var i = infoOf(c.jid);
+        return [i.name, i.pushname, i.verifiedName, i.number && '+' + i.number, i.number].some(function (n) { return n && texts[String(n).toLowerCase()]; });
+      });
+      return hits.length === 1 ? hits[0].jid : '';
+    });
   }
 
   // DOM fallback: records visible messages (insert-only) and catches "deleted" placeholders even if the WPP event is missed.
@@ -1980,6 +2342,9 @@
           missingChat: all.filter(function (m) { return !m.chatId && !parseId(m.id); }).length,
           missingSender: all.filter(function (m) { return !m.author && !m.fromMe && !(parseId(m.id) || {}).participant && isGroupJid(m.chatId); }).length
         },
+        rules: { global: { retentionDays: config.global.retentionDays, maxMediaMB: config.global.maxMediaMB, captureOff: CATS.filter(function (k) { return config.global.capture[k] === false; }) },
+          kinds: (function () { var o = {}; KINDS.forEach(function (k) { o[k] = layerSummary(config.kinds[k]) || 'follows global'; }); return o; })(),
+          overrides: (function () { var o = { total: 0, ignored: 0, disabled: 0 }; KINDS.forEach(function (k) { o[k] = 0; }); Object.keys(config.overrides).forEach(function (key) { var v = config.overrides[key]; o.total++; o[jidKind(key)]++; if (v.ignored) o.ignored++; if (v.disabled) o.disabled++; }); return o; })() },
         debug: state.debug,
         snippets: snips.map(function (s) { return { name: s.name, autorun: !!s.autorun, chars: (s.code || '').length }; }),
         recentErrors: logBuf.filter(function (l) { return l.l === 'error' || l.l === 'warn'; }).slice(-30).map(function (l) { return fmtLine(l).slice(0, 600); }),
@@ -2361,7 +2726,7 @@
 
   // Escape closes the top-most open WAS surface (one per press). Works whatever has focus, except inside the PDF
   // plugin, which swallows keys - its title-bar Close covers that.
-  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
+  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-kindovr', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
   function closeTopModal() {
     if (dbg.picking) { stopPicker(); return true; } // Esc cancels element-picking first
     var cands = MODAL_IDS.map(function (id) { return document.getElementById(id); }).filter(Boolean);
@@ -2405,6 +2770,61 @@
     }).observe(document.body, { childList: true, subtree: true });
   }
 
+  // Import a history / cache export (any version). Merges into what is stored; never deletes. Skips outgoing records
+  // (WAS keeps incoming only). Processes in batches so very large exports don't open thousands of transactions at once.
+  function importHistory(fileOrData) {
+    var read = (fileOrData && typeof fileOrData.text === 'function') ? fileOrData.text() : Promise.resolve(typeof fileOrData === 'string' ? fileOrData : JSON.stringify(fileOrData));
+    return read.then(function (txt) {
+      var data; try { data = JSON.parse(txt); } catch (e) { throw new Error('file is not valid JSON'); }
+      if (data && data.app === 'wa-stealth-config') throw new Error('this is a config export - use Import config in Settings');
+      if (!data || !Array.isArray(data.messages)) throw new Error('not a WAS history/cache export (no messages list)');
+      var res = { added: 0, merged: 0, skippedOwn: 0, skippedBad: 0, mediaFailed: 0, events: 0 };
+      var list = data.messages.filter(function (m) { if (m && typeof m.id === 'string' && m.id) return true; res.skippedBad++; return false; });
+      function one(m) {
+        var rec = Object.assign({}, m);
+        if (rec.fromMe === true || isOwnId(rec.id)) { res.skippedOwn++; return Promise.resolve(); }
+        var prep = rec.dataUrl ? dataURLToBlob(rec.dataUrl).then(function (b) { rec.blob = b; }, function () { res.mediaFailed++; }) : Promise.resolve();
+        return prep.then(function () {
+          delete rec.dataUrl;
+          if (!Array.isArray(rec.versions)) rec.versions = [];
+          fillFromId(rec);
+          return withLock(rec.id, function () {
+            return idb.get(rec.id).then(function (old) {
+              if (!old) { res.added++; return idb.put(rec); }
+              res.merged++;
+              // merge: keep every distinct version, keep deletion/edit markers from either side
+              var seen = {}, merged = [];
+              (old.versions || []).concat(rec.versions).forEach(function (v) { if (!v) return; var k = v.kind + '|' + v.at + '|' + v.text; if (!seen[k]) { seen[k] = 1; merged.push(v); } });
+              merged.sort(function (a, b) { return toMs(a.at) - toMs(b.at); });
+              old.versions = merged;
+              old.deletedAt = old.deletedAt || rec.deletedAt || null;
+              old.editedAt = old.editedAt || rec.editedAt || null;
+              ['chatId', 'author', 'pushname', 'waType', 'ts'].forEach(function (k) { if (!old[k] && rec[k]) old[k] = rec[k]; });
+              if (!(old.blob instanceof Blob) && rec.blob instanceof Blob) old.blob = rec.blob;
+              return idb.put(old);
+            });
+          });
+        });
+      }
+      var chain = Promise.resolve();
+      for (var i = 0; i < list.length; i += 50) (function (batch) { chain = chain.then(function () { return Promise.all(batch.map(one)); }); })(list.slice(i, i + 50));
+      return chain.then(function () {
+        return idb.events().then(function (existing) {
+          var have = {}; (existing || []).forEach(function (e) { have[e.kind + '|' + e.id + '|' + e.at] = 1; });
+          var add = (Array.isArray(data.events) ? data.events : []).filter(function (ev) { var k = ev && ev.kind + '|' + ev.id + '|' + ev.at; if (!ev || !ev.id || have[k]) return false; have[k] = 1; return true; });
+          res.events = add.length;
+          return Promise.all(add.map(function (ev) { var c = Object.assign({}, ev); delete c.eid; return idb.event(c); }));
+        });
+      }).then(function () {
+        res.summary = res.added + ' added, ' + res.merged + ' merged' + (res.events ? ', ' + res.events + ' events' : '') +
+          (res.skippedOwn ? ', ' + res.skippedOwn + ' outgoing skipped' : '') + (res.skippedBad ? ', ' + res.skippedBad + ' invalid skipped' : '') +
+          (res.mediaFailed ? ', ' + res.mediaFailed + ' media could not be decoded' : '');
+        log('imported:', res.summary);
+        return res;
+      });
+    });
+  }
+
   // ---------- Public API ----------
   window.waStealth = {
     version: VERSION,
@@ -2428,43 +2848,7 @@
     exportHistory: function () {
       return Promise.all([idb.all(), idb.events()]).then(function (r) { return exportRecords(r[0] || [], r[1] || [], ''); });
     },
-    importHistory: function (fileOrData) {
-      var read = (fileOrData && typeof fileOrData.text === 'function') ? fileOrData.text() : Promise.resolve(typeof fileOrData === 'string' ? fileOrData : JSON.stringify(fileOrData));
-      return read.then(function (txt) {
-        var data = JSON.parse(txt);
-        if (!data || !Array.isArray(data.messages)) throw new Error('not a wa-stealth export');
-        var n = 0;
-        var jobs = data.messages.filter(function (m) { return m && m.id; }).map(function (m) {
-          n++;
-          var prep = m.dataUrl ? dataURLToBlob(m.dataUrl).then(function (b) { m.blob = b; delete m.dataUrl; return m; }) : Promise.resolve(m);
-          return prep.then(function (rec) {
-            fillFromId(rec);
-            return withLock(rec.id, function () {
-              return idb.get(rec.id).then(function (old) {
-                if (!old) return idb.put(rec);
-                // merge: keep every distinct version, keep deletion/edit markers from either side
-                var seen = {}, merged = [];
-                (old.versions || []).concat(rec.versions || []).forEach(function (v) { var k = v.kind + '|' + v.at + '|' + v.text; if (!seen[k]) { seen[k] = 1; merged.push(v); } });
-                merged.sort(function (a, b) { return toMs(a.at) - toMs(b.at); });
-                old.versions = merged;
-                old.deletedAt = old.deletedAt || rec.deletedAt || null;
-                old.editedAt = old.editedAt || rec.editedAt || null;
-                ['chatId', 'author', 'pushname'].forEach(function (k) { if (!old[k] && rec[k]) old[k] = rec[k]; });
-                if (!old.blob && rec.blob) old.blob = rec.blob;
-                return idb.put(old);
-              });
-            });
-          });
-        });
-        return Promise.all(jobs).then(function () {
-          return idb.events().then(function (existing) {
-            var have = {}; (existing || []).forEach(function (e) { have[e.kind + '|' + e.id + '|' + e.at] = 1; });
-            return Promise.all((data.events || []).filter(function (ev) { return !have[ev.kind + '|' + ev.id + '|' + ev.at]; })
-              .map(function (ev) { var c = Object.assign({}, ev); delete c.eid; return idb.event(c); }));
-          });
-        }).then(function () { log('imported', n, 'messages'); return n; });
-      });
-    },
+    importHistory: function (fileOrData) { return importHistory(fileOrData).then(function (r) { return r.added + r.merged; }); },
     download: function (messageId) { return downloadBlob(messageId).then(function (b) { saveBlob(b); return b; }); },
     play: function (messageId) { return downloadBlob(messageId).then(playBlob); },
     view: function (messageId) { return downloadBlob(messageId).then(viewBlob); },
@@ -2477,7 +2861,8 @@
     exportCache: exportCache,
     resetSettings: resetSettings,
     fullReset: fullReset,
-    importConfig: function (fileOrObj) { if (fileOrObj && typeof fileOrObj.text === 'function') return importConfig(fileOrObj); config = normalizeConfig(fileOrObj && fileOrObj.config ? fileOrObj.config : fileOrObj); return saveConfig(); },
+    importConfig: importConfig,
+    importHistoryDetailed: importHistory,
     prune: pruneRetention,
     _test: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, domScan: domScan, decorate: decorate, renderHistory: renderHistory, installHooks: installHooks, parseId: parseId, fillFromId: fillFromId, resolveInfo: resolveInfo, recordLabels: recordLabels, runCode: runCode, showPanel: showPanel, inspectEl: inspectEl, renderDebugTab: renderDebugTab, dbg: dbg, uniqueSel: uniqueSel, genericSel: genericSel,
       captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride, resetSettings: resetSettings, exportCache: exportCache }
