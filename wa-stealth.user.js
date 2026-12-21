@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.8.0
+// @version      6.8.1
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.8.0';
+  var VERSION = '6.8.1';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -1387,6 +1387,29 @@
       return saveConfig();
     });
   }
+  // Reset: wipe stored SETTINGS only (config, theme, debug flag, badge/panel/debug positions, snippets, ignore list,
+  // logs, maintenance flags) - captured history/media is kept.
+  function resetSettings() {
+    return tx('settings', 'readwrite', function (s) { return s.clear(); }).then(function () {
+      config = normalizeConfig(null);
+      state.theme = 'light'; applyTheme('light');
+      state.badge = true; state.debug = false; hideDebug();
+      infoCache = {};
+      if (badgeEl) { badgeEl.style.left = '12px'; badgeEl.style.top = '38%'; }
+      updateBadge();
+      log('settings reset (history kept)');
+    });
+  }
+  // Full reset: delete the whole IndexedDB database (settings + all history/media/events), then reload fresh.
+  function fullReset() {
+    var closeDb = (dbPromise || Promise.resolve()).then(function (d) { try { if (d && d.close) d.close(); } catch (e) {} });
+    return closeDb.then(function () {
+      dbPromise = null;
+      return new Promise(function (res) { var r = indexedDB.deleteDatabase(DB_NAME); r.onsuccess = r.onerror = r.onblocked = function () { res(); }; });
+    }).then(function () { location.reload(); });
+  }
+  // Cache backup = all captured messages + media + events, WITHOUT any settings. Import merges (never deletes current cache).
+  function exportCache() { return Promise.all([idb.all(), idb.events()]).then(function (r) { return exportRecords(r[0] || [], r[1] || [], 'cache'); }); }
   // Per-chat override editor, openable straight from a chat (header button) without going into full Settings.
   function showChatOverride(jid) {
     if (!jid) { toast('Open a chat first'); return; }
@@ -1525,6 +1548,21 @@
         os.appendChild(card);
       });
     });
+    // Backup & reset
+    var bz = sec('Backup & reset');
+    var cacheNote = document.createElement('div'); cacheNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; cacheNote.textContent = 'Cache = captured messages, voice, media and attachments (no settings). Import merges and never deletes your current cache.'; bz.appendChild(cacheNote);
+    var cacheRow = document.createElement('div'); cacheRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px';
+    cacheRow.appendChild(btn('Export cache', function () { exportCache(); }));
+    var cfin = document.createElement('input'); cfin.type = 'file'; cfin.accept = '.json,application/json'; cfin.style.display = 'none';
+    cfin.onchange = function () { var f = cfin.files[0]; cfin.value = ''; if (f) window.waStealth.importHistory(f).then(function (n) { toast('Imported ' + n + ' cache entries'); }).catch(function (e) { toast('Import failed: ' + e.message); }); };
+    cacheRow.appendChild(btn('Import cache', function () { cfin.click(); })); cacheRow.appendChild(cfin);
+    bz.appendChild(cacheRow);
+    var resetNote = document.createElement('div'); resetNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; resetNote.textContent = 'Reset = clear WAS settings (globals, overrides, theme, positions, snippets, logs). History/cache is kept. Full reset wipes everything.'; bz.appendChild(resetNote);
+    var dzr = document.createElement('div'); dzr.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
+    dzr.appendChild(btn('Reset settings', function () { waConfirm('Reset all WAS settings to defaults?\n\nThis clears globals, per-chat overrides, theme, positions, snippets and logs. Your captured history and media are KEPT.', function () { resetSettings().then(function () { renderSettings(body); }); }); }, ';background:#5a1f26;color:#ffb3ba'));
+    dzr.appendChild(btn('Full reset (wipe everything)', function () { waConfirm('FULL RESET \u2014 delete EVERYTHING WAS has stored?\n\nThis permanently deletes all captured history, voice, media and attachments AND all settings, then reloads the page. This cannot be undone.', function () { fullReset(); }); }, ';background:#5a1f26;color:#ffb3ba'));
+    bz.appendChild(dzr);
+    body.appendChild(bz);
   }
 
   // Rich popup for a captured message: who/where/when, every text version, and any attachment to view/play/download.
@@ -2242,10 +2280,13 @@
     downloadProfilePic: function (jid) { return downloadProfilePic(normJid(jid)); },
     config: function () { return JSON.parse(JSON.stringify(config)); },
     exportConfig: exportConfig,
+    exportCache: exportCache,
+    resetSettings: resetSettings,
+    fullReset: fullReset,
     importConfig: function (fileOrObj) { if (fileOrObj && typeof fileOrObj.text === 'function') return importConfig(fileOrObj); config = normalizeConfig(fileOrObj && fileOrObj.config ? fileOrObj.config : fileOrObj); return saveConfig(); },
     prune: pruneRetention,
     _test: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, domScan: domScan, decorate: decorate, renderHistory: renderHistory, installHooks: installHooks, parseId: parseId, fillFromId: fillFromId, resolveInfo: resolveInfo, recordLabels: recordLabels, runCode: runCode, showPanel: showPanel, inspectEl: inspectEl, renderDebugTab: renderDebugTab, dbg: dbg, uniqueSel: uniqueSel, genericSel: genericSel,
-      captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride }
+      captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride, resetSettings: resetSettings, exportCache: exportCache }
   };
 
   loadLogs();
