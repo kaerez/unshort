@@ -1,6 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
-// @namespace    https://web.whatsapp.com/
+// @namespace    https://github.com/kaerez/unshort/
+// @supportURL   https://github.com/kaerez/unshort/
 // @version      6.8.6
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
@@ -10,7 +11,28 @@
 // @run-at       document-start
 // @grant        none
 // @require      https://raw.githubusercontent.com/kaerez/unshort/main/wppconnect-wa.js
+// @license      AGPL-3.0-or-later OR a proprietary Commercial License
+// @copyright    2026, Erez Kalman
 // ==/UserScript==
+
+/*
+ * WAS - WhatsApp Stealth
+ * Copyright (c) 2026 Erez Kalman. All Rights Reserved.
+ * SPDX-License-Identifier: AGPL-3.0-or-later OR SEE LICENSE IN README.md
+ *
+ * Dual-licensed under the GNU Affero General Public License v3.0 or later
+ * (AGPL-3.0-or-later) OR a proprietary Commercial License.
+ * See https://github.com for commercial terms
+ * and Contributor License Agreement (CLA) requirements.
+ *
+ * ---------------------------------------------------------------------------
+ * Third-Party Notices:
+ * This script loads wppconnect-team/wa-js (v4.8.6), licensed under the
+ * Apache License, Version 2.0 (http://apache.org).
+ * Copyright (c) WPPConnect Team.
+ * ---------------------------------------------------------------------------
+ */
+
 (function () {
   'use strict';
   var VERSION = '6.8.6';
