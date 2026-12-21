@@ -4,7 +4,7 @@
 // @version      6.8.6
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
-// @description  WhatsApp Stealth
+// @description  WAS - WhatsApp Stealth
 // @author       Erez Kalman
 // @match        https://web.whatsapp.com/*
 // @run-at       document-start
