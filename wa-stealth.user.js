@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.6.0
+// @version      6.7.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -25,22 +25,29 @@
   function whenBody(fn) { if (document.body) fn(); else setTimeout(function () { whenBody(fn); }, 300); }
 
   // ---------- Theme (light / dark). Light overrides the dark inline styles via !important on .was-root surfaces. ----------
+  var L = 'html[data-was-theme="light"] .was-root';
   var THEME_CSS = [
-    'html[data-was-theme="light"] .was-root{background:#ffffff!important;color:#1f2933!important;border-color:#d7dde3!important;box-shadow:0 10px 40px rgba(0,0,0,.18)!important}',
-    'html[data-was-theme="light"] .was-root [style*="#0b141a"]{background-color:#ffffff!important}',
-    'html[data-was-theme="light"] .was-root [style*="#111b21"]{background-color:#f6f8fa!important}',
-    'html[data-was-theme="light"] .was-root [style*="#202c33"]{background-color:#eef1f4!important}',
-    'html[data-was-theme="light"] .was-root [style*="#1f2c34"]{background-color:#ffffff!important}',
-    'html[data-was-theme="light"] .was-root [style*="#2a3942"]{background-color:#e7ebef!important;border-color:#d7dde3!important}',
-    'html[data-was-theme="light"] .was-root [style*="#0b141a"],html[data-was-theme="light"] .was-root [style*="#111b21"]{border-color:#d7dde3!important}',
-    'html[data-was-theme="light"] .was-root [style*="#e9edef"],html[data-was-theme="light"] .was-root [style*="#eee"],html[data-was-theme="light"] .was-root [style*="#d1d7db"],html[data-was-theme="light"] .was-root [style*="#aebac1"]{color:#1f2933!important}',
-    'html[data-was-theme="light"] .was-root [style*="#8696a0"],html[data-was-theme="light"] .was-root [style*="#667"],html[data-was-theme="light"] .was-root [style*="#777"],html[data-was-theme="light"] .was-root [style*="#999"]{color:#5b6b76!important}',
-    'html[data-was-theme="light"] .was-root input,html[data-was-theme="light"] .was-root select,html[data-was-theme="light"] .was-root textarea{background:#f0f2f5!important;color:#1f2933!important;border-color:#cfd8dd!important}',
-    'html[data-was-theme="light"] .was-root ::placeholder{color:#8a97a3!important}',
-    'html[data-was-theme="light"] .was-root pre{background:#f0f2f5!important}',
-    'html[data-was-theme="light"] .was-root [style*="#8ab4f8"]{color:#1a73e8!important}',
-    'html[data-was-theme="light"] .was-root [style*="#ff8a80"]{color:#c0392b!important}',
-    'html[data-was-theme="light"] .was-root [style*="#ffd180"]{color:#b8860b!important}'
+    // Surfaces
+    L + '{background:#ffffff!important;color:#111b21!important;border-color:#d7dde3!important;box-shadow:0 10px 40px rgba(0,0,0,.18)!important}',
+    // Every text dark by default (fixes faint grey-on-white); colours below are restored at higher specificity.
+    L + ' *{color:#111b21!important}',
+    L + ' [style*="#0b141a"]{background-color:#ffffff!important}',
+    L + ' [style*="#111b21"]{background-color:#f6f8fa!important}',
+    L + ' [style*="#202c33"]{background-color:#eef1f4!important}',
+    L + ' [style*="#1f2c34"]{background-color:#ffffff!important}',
+    L + ' [style*="#2a3942"]{background-color:#e7ebef!important;border-color:#d7dde3!important}',
+    L + ' [style*="#5a1f26"]{background-color:#fbe3e5!important}',
+    L + ' input,' + L + ' select,' + L + ' textarea,' + L + ' pre{background:#f0f2f5!important;color:#111b21!important;border-color:#cfd8dd!important}',
+    L + ' ::placeholder{color:#7a8894!important}',
+    // Muted text: readable but still secondary
+    L + ' [style*="#8696a0"],' + L + ' [style*="#667"],' + L + ' [style*="#777"],' + L + ' [style*="#999"],' + L + ' [style*="#aebac1"]{color:#44515a!important}',
+    // Semantic colours, darkened for white
+    L + ' [style*="#8ab4f8"]{color:#1a66c9!important}',
+    L + ' [style*="#ff8a80"]{color:#c0392b!important}',
+    L + ' [style*="#ffd180"]{color:#9a6a00!important}',
+    L + ' [style*="#ffb3ba"]{color:#b3261e!important}',
+    // Keep white text on the coloured (green/red) accent surfaces (buttons, active tabs)
+    L + ' [style*="#128c4a"],' + L + ' [style*="#005c4b"],' + L + ' [style*="#f15c6d"]{color:#ffffff!important}'
   ].join('\n');
   function injectTheme() { if (document.getElementById('wa-stealth-theme')) return; var st = document.createElement('style'); st.id = 'wa-stealth-theme'; st.textContent = THEME_CSS; (document.head || document.documentElement).appendChild(st); }
   function applyTheme(t) { state.theme = t === 'dark' ? 'dark' : 'light'; injectTheme(); document.documentElement.setAttribute('data-was-theme', state.theme); updateThemeChips(); }
@@ -605,6 +612,7 @@
     d.appendChild(box); document.body.appendChild(d);
     function close() { d.remove(); document.removeEventListener('keydown', onKey, true); }
     function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } }
+    d.__close = close;
     document.addEventListener('keydown', onKey, true);
     xb.onclick = close;
     ok.onclick = function () { close(); if (!info && cb) cb(); };
@@ -634,6 +642,57 @@
     };
     if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).then(function () { return true; }, fallback);
     return Promise.resolve(fallback());
+  }
+  // Re-encode an image blob to PNG (the one raster type the clipboard reliably accepts across apps).
+  function blobToPng(blob) {
+    if (/^image\/png/.test(blob.type)) return Promise.resolve(blob);
+    return new Promise(function (res, rej) {
+      var url = URL.createObjectURL(blob), img = new Image();
+      img.onload = function () { try { var c = document.createElement('canvas'); c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height; c.getContext('2d').drawImage(img, 0, 0); c.toBlob(function (b) { URL.revokeObjectURL(url); b ? res(b) : rej(new Error('encode failed')); }, 'image/png'); } catch (e) { URL.revokeObjectURL(url); rej(e); } };
+      img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('decode failed')); };
+      img.src = url;
+    });
+  }
+  // Grab a representative frame from a video blob as PNG (so "copy" on a video yields a pasteable image).
+  function videoFrameToPng(blob) {
+    return new Promise(function (res, rej) {
+      var url = URL.createObjectURL(blob), v = document.createElement('video'), done = false;
+      v.muted = true; v.preload = 'auto';
+      function fail(e) { if (done) return; done = true; URL.revokeObjectURL(url); rej(e || new Error('frame failed')); }
+      function grab() { if (done) return; try { var c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; if (!c.width) return fail(new Error('no frame')); c.getContext('2d').drawImage(v, 0, 0); c.toBlob(function (b) { done = true; URL.revokeObjectURL(url); b ? res(b) : rej(new Error('encode failed')); }, 'image/png'); } catch (e) { fail(e); } }
+      v.onloadeddata = function () { try { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); } catch (e) { grab(); } };
+      v.onseeked = grab; v.onerror = function () { fail(new Error('video decode failed')); };
+      v.src = url; setTimeout(function () { if (!done) grab(); }, 3000);
+    });
+  }
+  // Copy a blob to the OS clipboard. Images/stickers and a video frame become image/png; other types the clipboard can't carry.
+  function copyBlobToClipboard(blob) {
+    if (!navigator.clipboard || !window.ClipboardItem) return Promise.reject(new Error('clipboard unavailable here'));
+    var t = String(blob.type || '');
+    var png = /^image\//.test(t) ? blobToPng(blob) : /^video\//.test(t) ? videoFrameToPng(blob) : null;
+    if (!png) return Promise.reject(new Error('UNSUPPORTED'));
+    return png.then(function (p) { return navigator.clipboard.write([new ClipboardItem({ 'image/png': p })]); });
+  }
+  // A record's who/where/when + all text versions, as plain text (isolate marks stripped for clean paste).
+  function recordAsText(rec) {
+    var L = recordLabels(rec), lines = [L.who + ' \u00b7 ' + L.where];
+    if (rec.ts) lines.push('sent ' + fmt(rec.ts));
+    if (rec.editedAt) lines.push('edited ' + fmt(rec.editedAt));
+    if (rec.deletedAt) lines.push('deleted ' + fmt(rec.deletedAt));
+    (rec.versions || []).filter(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped'; }).forEach(function (v) { lines.push(v.kind + ' ' + fmt(v.at) + ': ' + String(v.text || '')); });
+    return lines.join('\n').replace(/[\u2066\u2069]/g, '');
+  }
+  // Copy a history record: media -> image on clipboard (falls back to its text); text -> text.
+  function copyRecord(rec, getBlob) {
+    var isMedia = isMediaRecord(rec) || MEDIA_TYPES.indexOf(rec.waType || rec.type) > -1;
+    var hasText = (rec.versions || []).some(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped' && v.text; });
+    if (isMedia && getBlob) {
+      return getBlob().then(copyBlobToClipboard).then(function () { toast('Copied to clipboard'); }).catch(function (e) {
+        if (e && e.message === 'UNSUPPORTED') { if (hasText) return copyText(recordAsText(rec)).then(function () { toast('Copied text (this media type can\u2019t go on the clipboard \u2014 use Download)'); }); return toast('This media type can\u2019t be copied \u2014 use Download'); }
+        return toast('Copy failed: ' + (e && e.message || e));
+      });
+    }
+    return copyText(recordAsText(rec)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); });
   }
 
   // ---------- Badge ----------
@@ -961,6 +1020,7 @@
           html += '<div style="border-top:1px solid #333;padding:6px 0">' +
             '<span style="float:right;margin-left:8px"><span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
             (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-dl="' + i + '">download</span> ' : '') +
+            '<span style="cursor:pointer;color:#8ab4f8" data-copy="' + i + '">copy</span> ' +
             '<span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span>' +
             '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
             (L.canOpen ? '<span style="' + LINK + '" data-jump-chat="' + i + '" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
@@ -1012,6 +1072,16 @@
             else if (String(m.text || '').indexOf('data:') === 0) p = dataURLToBlob(m.text);
             else p = downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
             p.then(function (b) { saveBlob(b); }).catch(function (e) { waInfo('Media unavailable: ' + e.message); });
+          };
+        });
+        el.querySelectorAll('[data-copy]').forEach(function (btn) {
+          btn.onclick = function () {
+            var m = msgs[Number(btn.getAttribute('data-copy'))]; if (!m) return;
+            copyRecord(m, function () {
+              if (m.blob instanceof Blob) return Promise.resolve(m.blob);
+              if (String(m.text || '').indexOf('data:') === 0) return dataURLToBlob(m.text);
+              return downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
+            });
           };
         });
         el.querySelectorAll('[data-del]').forEach(function (btn) {
@@ -1144,10 +1214,14 @@
   // A Download button pinned top-left of a media overlay (clear of the × and of the media controls).
   function addDownloadBar(wrap, blob, name) {
     if (!wrap || !(blob instanceof Blob) || !blob.size) return;
-    var dl = document.createElement('button'); dl.textContent = '\u2193 Download';
-    dl.style.cssText = 'position:absolute;top:16px;left:16px;background:#128c4a;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font:13px system-ui;box-shadow:0 2px 8px rgba(0,0,0,.4);z-index:3';
-    dl.onclick = function (e) { e.stopPropagation(); saveBlob(blob, name); };
-    wrap.appendChild(dl);
+    var bar = document.createElement('div');
+    bar.style.cssText = 'position:absolute;top:16px;left:16px;display:flex;gap:8px;z-index:3';
+    function mk(label, bg, fn) { var b = document.createElement('button'); b.textContent = label; b.style.cssText = 'background:' + bg + ';color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font:13px system-ui;box-shadow:0 2px 8px rgba(0,0,0,.4)'; b.onclick = function (e) { e.stopPropagation(); fn(); }; return b; }
+    bar.appendChild(mk('\u2193 Download', '#128c4a', function () { saveBlob(blob, name); }));
+    var t = String(blob.type || '');
+    if (/^image\//.test(t) || /^video\//.test(t)) bar.appendChild(mk('\u29C9 Copy', '#2a3942', function () { copyBlobToClipboard(blob).then(function () { toast('Copied image to clipboard'); }).catch(function (e) { toast(e && e.message === 'UNSUPPORTED' ? 'Can\u2019t copy this type \u2014 use Download' : ('Copy: ' + (e && e.message || e))); }); }));
+    else if (/^text\/|json|xml/.test(t)) bar.appendChild(mk('\u29C9 Copy', '#2a3942', function () { blob.text().then(function (s) { return copyText(s); }).then(function () { toast('Copied text'); }); }));
+    wrap.appendChild(bar);
   }
   function playBlob(blob) {
     var audio = document.createElement('audio');
@@ -1274,6 +1348,9 @@
           if (it.media) {
             row.appendChild(uiBtn('View', 'View/play without a receipt', function () { downloadBlob(it.id, c.jid).then(openBlob).catch(function (e) { toast('Status: ' + e.message); }); }));
             row.appendChild(uiBtn('\u2193', 'Download', function () { downloadBlob(it.id, c.jid).then(function (b) { saveBlob(b); }).catch(function (e) { toast('Status: ' + e.message); }); }, '#2a3942'));
+            row.appendChild(uiBtn('\u29C9', 'Copy to clipboard', function () { downloadBlob(it.id, c.jid).then(copyBlobToClipboard).then(function () { toast('Copied to clipboard'); }).catch(function (e) { toast(e && e.message === 'UNSUPPORTED' ? 'This type can\u2019t be copied \u2014 use Download' : ('Copy: ' + (e && e.message || e))); }); }, '#2a3942'));
+          } else if (it.text) {
+            row.appendChild(uiBtn('\u29C9 Copy', 'Copy text', function () { copyText(String(it.text)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }, '#2a3942'));
           }
           wrap.appendChild(row);
         });
@@ -1404,6 +1481,10 @@
       overlay('wa-stealth-msg', box);
       shieldKeys(box);
       var vd = box.querySelector('#was-mh-ver');
+      if ((rec.versions || []).some(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped' && v.text; })) {
+        var ct = uiBtn('\u29C9 Copy text', 'Copy the message text to clipboard', function () { copyText(recordAsText(rec)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }, '#2a3942');
+        ct.style.margin = '0 0 8px'; vd.appendChild(ct);
+      }
       (rec.versions || []).filter(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped'; }).forEach(function (v) {
         var d = document.createElement('div'); d.style.cssText = 'border-top:1px solid #2a3942;padding:6px 0'; d.setAttribute('dir', 'auto');
         d.textContent = v.kind + ' ' + fmt(v.at) + ': ' + String(v.text || ''); vd.appendChild(d);
@@ -1422,6 +1503,7 @@
       var row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
       row.appendChild(uiBtn('View / Play', 'Open without a receipt', function () { getBlob().then(openBlob).catch(function (e) { toast('Media: ' + e.message); }); }));
       row.appendChild(uiBtn('\u2193 Download', 'Save the file', function () { getBlob().then(function (b) { saveBlob(b); }).catch(function (e) { toast('Media: ' + e.message); }); }, '#2a3942'));
+      row.appendChild(uiBtn('\u29C9 Copy', 'Copy to clipboard', function () { copyRecord(rec, getBlob); }, '#2a3942'));
       md.appendChild(row);
     });
   }
@@ -1645,6 +1727,9 @@
 
   var dbg = { el: null, tab: 'console', picked: null, picking: false, hover: null, hl: null, code: '', filter: '', level: 'all', snippets: [] };
   var BTN = 'background:#2a3942;color:#e9edef;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
+  // Accent buttons: clean styles with NO #2a3942 base, so the light-theme grey-bg rule can't override their colour.
+  var ACC = 'background:#128c4a;color:#fff;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
+  var ACC2 = 'background:#005c4b;color:#fff;border:0;padding:3px 8px;border-radius:6px;cursor:pointer;font:11px system-ui';
   var INP = 'padding:3px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;font:11px system-ui';
   var MONO = 'font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word';
   function setDebug(on) {
@@ -1668,7 +1753,7 @@
     el.innerHTML =
       '<div data-dbg="drag" style="cursor:move;padding:6px 8px;display:flex;gap:6px;align-items:center;background:#202c33;user-select:none;touch-action:none">' +
         '<b style="flex:1">\uD83D\uDE0E WAS debug v' + VERSION + '</b>' +
-        '<button data-dbg="diag" style="' + BTN + ';background:#128c4a">Copy diagnostics</button>' +
+        '<button data-dbg="diag" style="' + ACC + '">Copy diagnostics</button>' +
         '<button data-dbg="close" title="Close (turns debug off)" style="' + BTN + '">\u00d7</button></div>' +
       '<div style="display:flex;gap:4px;padding:5px 8px;border-bottom:1px solid #2a3942">' +
         '<button data-tab="console" style="' + BTN + '">Console</button><button data-tab="dom" style="' + BTN + '">DOM</button><button data-tab="js" style="' + BTN + '">JS</button></div>' +
@@ -1811,7 +1896,7 @@
   function isOurs(n) { var e = n && (n.nodeType === 1 ? n : n.parentElement); return !!(e && e.closest && e.closest(OUR_SEL)); }
   function renderDomTab(body) {
     body.innerHTML = '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">' +
-      '<button data-d="pick" style="' + BTN + ';background:#005c4b">Pick element</button>' +
+      '<button data-d="pick" style="' + ACC2 + '">Pick element</button>' +
       '<button data-d="parent" style="' + BTN + '">Parent</button><button data-d="child" style="' + BTN + '">First child</button>' +
       '<button data-d="copysel" style="' + BTN + '">Copy selector</button><button data-d="copyhtml" style="' + BTN + '">Copy HTML</button>' +
       '<span style="color:#8696a0;align-self:center">picked element = $was</span></div>' +
@@ -1920,7 +2005,7 @@
   function saveSnippets() { return idb.putSetting('snippets', dbg.snippets); }
   function renderJsTab(body) {
     body.innerHTML = '<textarea data-j="code" spellcheck="false" placeholder="JavaScript, runs in the page (like the DevTools console). Globals: WPP, waStealth, $was. Ctrl/Cmd+Enter runs. With await, use return to show a value." style="width:100%;height:130px;box-sizing:border-box;resize:vertical;' + MONO + ';background:#0b141a;color:#e9edef;border:1px solid #2a3942;border-radius:6px;padding:6px"></textarea>' +
-      '<div style="display:flex;gap:6px;margin:6px 0;flex-wrap:wrap"><button data-j="run" style="' + BTN + ';background:#005c4b">Run</button>' +
+      '<div style="display:flex;gap:6px;margin:6px 0;flex-wrap:wrap"><button data-j="run" style="' + ACC2 + '">Run</button>' +
       '<input data-j="name" placeholder="Snippet name" style="' + INP + '"><button data-j="save" style="' + BTN + '">Save snippet</button></div>' +
       '<pre data-j="out" style="' + MONO + ';background:#0b141a;padding:6px;border-radius:6px;max-height:200px;overflow:auto;margin:0 0 8px;min-height:1.5em"></pre>' +
       '<div style="color:#8696a0;margin-bottom:4px">Saved snippets. Autorun ones run on every page load once WhatsApp is ready (results go to the Console tab).</div><div data-j="list"></div>';
@@ -1974,6 +2059,34 @@
         list.appendChild(row);
       });
     });
+  }
+
+  // Escape closes the top-most open WAS surface (one per press). Works whatever has focus, except inside the PDF
+  // plugin, which swallows keys - its title-bar Close covers that.
+  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
+  function closeTopModal() {
+    if (dbg.picking) { stopPicker(); return true; } // Esc cancels element-picking first
+    var cands = MODAL_IDS.map(function (id) { return document.getElementById(id); }).filter(Boolean);
+    if (!cands.length) return false;
+    cands.sort(function (a, b) {
+      var za = +getComputedStyle(a).zIndex || 0, zb = +getComputedStyle(b).zIndex || 0;
+      if (za !== zb) return za - zb;
+      return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+    });
+    var top = cands[cands.length - 1];
+    if (top.__close) top.__close();
+    else if (top.id === 'wa-stealth-panel') showPanel();
+    else if (top.id === 'wa-stealth-debug') setDebug(false);
+    else top.remove();
+    return true;
+  }
+  var escBound = false;
+  function bindEsc() {
+    if (escBound) return; escBound = true;
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if (closeTopModal()) { e.stopImmediatePropagation(); e.preventDefault(); }
+    }, true);
   }
 
   var decorateTimer = null;
@@ -2074,6 +2187,7 @@
   idb.getSetting('theme').then(function (r) { applyTheme((r && r.v) || 'light'); });
   idb.getSetting('debug').then(function (r) { state.debug = !!(r && r.v); if (state.debug) whenBody(showDebug); });
   setTimeout(runAutoSnippets, 30000); // fallback if wa-js never reports ready
+  bindEsc();
   waitForWPP(); observe();
   setInterval(updateBadge, 5000);
   setInterval(function () { if (config) pruneRetention(); }, 3600000); // hourly retention/size sweep
