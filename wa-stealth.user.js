@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://web.whatsapp.com/
-// @version      6.8.2
+// @version      6.8.3
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  Stealth read; edit/delete history in local IndexedDB; stealth media/status/profile-photo download & play; jump-to-message; debug window. Records only incoming messages. No panic button.
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  var VERSION = '6.8.2';
+  var VERSION = '6.8.3';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
@@ -1307,12 +1307,15 @@
     fetch(el.src).then(function (r) { return r.blob(); }).then(function (b) { saveBlob(b); toast('Status downloaded'); })
       .catch(function (e) { toast('Status download failed: ' + e.message); });
   }
-  // The status viewer's control bar (the ancestor holding both a Pause/Play and a Mute/Unmute button).
+  // The status viewer's control bar: the ancestor of its Pause/Play button that also holds Menu/Mute/More.
+  // (Image statuses have no Mute button, so Menu/More must count too.)
   function statusControlBar() {
     var p = [].find.call(document.querySelectorAll('[aria-label]'), function (e) { return /^(pause|play)$/i.test(e.getAttribute('aria-label') || '') && e.getBoundingClientRect().top < 140; });
     if (!p) return null;
-    for (var i = 0, n = p; i < 5 && n; i++, n = n.parentElement) { if (n.querySelector('[aria-label="Mute"],[aria-label="Unmute"]')) return n; }
-    return null;
+    for (var i = 0, n = p; i < 6 && n; i++, n = n.parentElement) {
+      if ([].some.call(n.querySelectorAll('[aria-label]'), function (x) { return /^(menu|mute|unmute|more)$/i.test(x.getAttribute('aria-label') || ''); })) return n;
+    }
+    return p.parentElement; // fallback: at least attach next to Pause
   }
   function downloadProfilePic(jid) { return profilePicBlob(jid).then(function (b) { saveBlob(b, 'wa-dp-' + jidUser(jid) + '.jpg'); }).catch(function (e) { toast('Profile photo: ' + e.message); }); }
   // Other people's status updates from wa-js's StatusV3Store (own status excluded).
