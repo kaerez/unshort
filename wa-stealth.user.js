@@ -14,7 +14,7 @@
   'use strict';
   var VERSION = '6.6.0';
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
-  var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
+  var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
   var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast';
   function noop() {}
   function nowISO() { return new Date().toISOString(); }
@@ -23,6 +23,29 @@
   function localDay(ms) { var d = new Date(ms); if (isNaN(d)) return ''; var p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
   function serialize(id) { if (!id) return ''; if (typeof id === 'string') return id; if (id._serialized) return String(id._serialized); try { var s = id.toString(); if (s && s !== '[object Object]') return s; } catch (e) {} return ''; }
   function whenBody(fn) { if (document.body) fn(); else setTimeout(function () { whenBody(fn); }, 300); }
+
+  // ---------- Theme (light / dark). Light overrides the dark inline styles via !important on .was-root surfaces. ----------
+  var THEME_CSS = [
+    'html[data-was-theme="light"] .was-root{background:#ffffff!important;color:#1f2933!important;border-color:#d7dde3!important;box-shadow:0 10px 40px rgba(0,0,0,.18)!important}',
+    'html[data-was-theme="light"] .was-root [style*="#0b141a"]{background-color:#ffffff!important}',
+    'html[data-was-theme="light"] .was-root [style*="#111b21"]{background-color:#f6f8fa!important}',
+    'html[data-was-theme="light"] .was-root [style*="#202c33"]{background-color:#eef1f4!important}',
+    'html[data-was-theme="light"] .was-root [style*="#1f2c34"]{background-color:#ffffff!important}',
+    'html[data-was-theme="light"] .was-root [style*="#2a3942"]{background-color:#e7ebef!important;border-color:#d7dde3!important}',
+    'html[data-was-theme="light"] .was-root [style*="#0b141a"],html[data-was-theme="light"] .was-root [style*="#111b21"]{border-color:#d7dde3!important}',
+    'html[data-was-theme="light"] .was-root [style*="#e9edef"],html[data-was-theme="light"] .was-root [style*="#eee"],html[data-was-theme="light"] .was-root [style*="#d1d7db"],html[data-was-theme="light"] .was-root [style*="#aebac1"]{color:#1f2933!important}',
+    'html[data-was-theme="light"] .was-root [style*="#8696a0"],html[data-was-theme="light"] .was-root [style*="#667"],html[data-was-theme="light"] .was-root [style*="#777"],html[data-was-theme="light"] .was-root [style*="#999"]{color:#5b6b76!important}',
+    'html[data-was-theme="light"] .was-root input,html[data-was-theme="light"] .was-root select,html[data-was-theme="light"] .was-root textarea{background:#f0f2f5!important;color:#1f2933!important;border-color:#cfd8dd!important}',
+    'html[data-was-theme="light"] .was-root ::placeholder{color:#8a97a3!important}',
+    'html[data-was-theme="light"] .was-root pre{background:#f0f2f5!important}',
+    'html[data-was-theme="light"] .was-root [style*="#8ab4f8"]{color:#1a73e8!important}',
+    'html[data-was-theme="light"] .was-root [style*="#ff8a80"]{color:#c0392b!important}',
+    'html[data-was-theme="light"] .was-root [style*="#ffd180"]{color:#b8860b!important}'
+  ].join('\n');
+  function injectTheme() { if (document.getElementById('wa-stealth-theme')) return; var st = document.createElement('style'); st.id = 'wa-stealth-theme'; st.textContent = THEME_CSS; (document.head || document.documentElement).appendChild(st); }
+  function applyTheme(t) { state.theme = t === 'dark' ? 'dark' : 'light'; injectTheme(); document.documentElement.setAttribute('data-was-theme', state.theme); updateThemeChips(); }
+  function toggleTheme() { applyTheme(state.theme === 'light' ? 'dark' : 'light'); idb.putSetting('theme', state.theme); }
+  function updateThemeChips() { [].forEach.call(document.querySelectorAll('[data-was-themechip]'), function (c) { c.textContent = state.theme === 'light' ? '\u263C Light' : '\u263E Dark'; }); }
 
   // ---------- Logging (kept across reloads in IndexedDB) ----------
   var LOG_MAX = 400, logBuf = [], logsLoaded = false, logTimer = null;
@@ -566,9 +589,13 @@
     var d = document.createElement('div'); d.id = 'wa-stealth-confirm';
     d.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:2147483647;display:flex;align-items:center;justify-content:center';
     var box = document.createElement('div');
-    box.style.cssText = 'background:#1f2c34;color:#e9edef;padding:20px;border-radius:12px;max-width:420px;max-height:80vh;overflow:auto;font:14px sans-serif';
+    box.className = 'was-root';
+    box.style.cssText = 'position:relative;background:#1f2c34;color:#e9edef;padding:20px;border-radius:12px;max-width:420px;max-height:80vh;overflow:auto;font:14px sans-serif';
+    var xb = document.createElement('span'); xb.textContent = '\u2715'; xb.title = 'Close';
+    xb.style.cssText = 'position:absolute;top:8px;right:10px;cursor:pointer;color:#8696a0;font:16px system-ui;padding:2px 6px';
+    box.appendChild(xb);
     var text = document.createElement('div');
-    text.style.cssText = 'margin-bottom:16px;white-space:pre-wrap;word-break:break-word';
+    text.style.cssText = 'margin-bottom:16px;white-space:pre-wrap;word-break:break-word;padding-right:16px';
     text.textContent = msg; // textContent, never innerHTML: message text is attacker-controlled
     var ok = document.createElement('button'); ok.textContent = info ? 'Close' : 'OK';
     ok.style.cssText = 'background:' + (info ? '#2a3942' : '#f15c6d') + ';color:#fff;border:0;padding:8px 16px;border-radius:8px;margin-right:8px;cursor:pointer';
@@ -579,6 +606,7 @@
     function close() { d.remove(); document.removeEventListener('keydown', onKey, true); }
     function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } }
     document.addEventListener('keydown', onKey, true);
+    xb.onclick = close;
     ok.onclick = function () { close(); if (!info && cb) cb(); };
     if (cancel) cancel.onclick = close;
     d.onclick = function (e) { if (e.target === d) close(); };
@@ -773,12 +801,14 @@
     if (panelEl) { panelEl.remove(); panelEl = null; return; }
     panelEl = document.createElement('div');
     panelEl.id = 'wa-stealth-panel';
+    panelEl.className = 'was-root';
     panelEl.style.cssText = 'position:fixed;left:64px;top:56px;z-index:99999;width:min(500px,94vw);max-height:84vh;overflow:auto;background:#0b141a;color:#e9edef;font:12px system-ui;padding:0;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.6);border:1px solid #2a3942';
     var PINP = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
     var PBTN = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
     panelEl.innerHTML =
       '<div id="was-drag" style="cursor:move;user-select:none;touch-action:none;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#111b21;border-radius:12px 12px 0 0;border-bottom:1px solid #2a3942">' +
         '<span style="font-size:16px">\uD83D\uDE0E</span><b style="flex:1">WAS \u2014 WhatsApp Stealth <span style="color:#667;font-weight:400">v' + VERSION + '</span></b>' +
+        '<span id="was-theme" data-was-themechip="1" title="Switch light / dark" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u263C Light</span>' +
         '<span id="was-settings" title="Retention, size limits, per-chat capture" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u2699 Settings</span>' +
         '<span id="was-statuspanel" title="Statuses & profile photos" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Statuses</span>' +
         '<span id="was-close" title="Close" style="cursor:pointer;padding:2px 8px;border-radius:6px;background:#2a3942;font-weight:700">\u2715</span></div>' +
@@ -807,7 +837,7 @@
     clampPanel();
     var pdrag = null, dragEl = panelEl.querySelector('#was-drag');
     dragEl.addEventListener('pointerdown', function (e) {
-      if (/was-close|was-settings|was-statuspanel/.test(e.target.id)) return;
+      if (/was-close|was-theme|was-settings|was-statuspanel/.test(e.target.id)) return;
       var r = panelEl.getBoundingClientRect(); pdrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
       try { dragEl.setPointerCapture(e.pointerId); } catch (er) {}
     });
@@ -822,9 +852,11 @@
       pdrag = null;
     });
     panelEl.querySelector('#was-close').onclick = showPanel;
+    panelEl.querySelector('#was-theme').onclick = toggleTheme;
     panelEl.querySelector('#was-settings').onclick = showSettingsPanel;
     panelEl.querySelector('#was-statuspanel').onclick = showStatusPanel;
     panelEl.querySelector('#was-refresh').onclick = renderHistory;
+    updateThemeChips();
     window.addEventListener('resize', clampPanel);
     var dcb = panelEl.querySelector('#was-debug');
     dcb.checked = state.debug;
@@ -1200,6 +1232,7 @@
   var statusBox = null;
   function showStatusPanel() {
     var box = document.createElement('div');
+    box.className = 'was-root';
     box.style.cssText = 'background:#111b21;color:#e9edef;width:540px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;padding:14px;font:12px system-ui';
     box.innerHTML = '<b>Statuses &amp; profile photos</b> <span style="color:#777">v' + VERSION + '</span>' +
       '<div style="color:#8696a0;margin:6px 0">Viewing or downloading here sends no "viewed"/"seen" receipt.</div>' +
@@ -1265,6 +1298,7 @@
   }
   function showSettingsPanel() {
     var box = document.createElement('div');
+    box.className = 'was-root';
     box.style.cssText = 'background:#0b141a;color:#e9edef;width:580px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;font:12px system-ui;border:1px solid #2a3942';
     box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b style="flex:1">\u2699 WAS settings <span style="color:#667;font-weight:400">v' + VERSION + '</span></b></div><div id="was-set-body" style="padding:12px"></div>';
     overlay('wa-stealth-settings', box);
@@ -1302,6 +1336,15 @@
       return g;
     }
     body.innerHTML = '';
+    // Appearance
+    var ap = sec('Appearance');
+    var trow = document.createElement('div'); trow.style.cssText = 'display:flex;gap:6px;align-items:center';
+    var tl = document.createElement('span'); tl.style.cssText = 'flex:1;color:#d1d7db'; tl.textContent = 'Theme';
+    var light = btn('\u263C White', function () { applyTheme('light'); idb.putSetting('theme', 'light'); mark(); });
+    var dark = btn('\u263E Black', function () { applyTheme('dark'); idb.putSetting('theme', 'dark'); mark(); });
+    function mark() { light.style.outline = state.theme === 'light' ? '2px solid #128c4a' : 'none'; dark.style.outline = state.theme === 'dark' ? '2px solid #128c4a' : 'none'; }
+    mark();
+    trow.appendChild(tl); trow.appendChild(light); trow.appendChild(dark); ap.appendChild(trow); body.appendChild(ap);
     // Global
     var g = config.global, gs = sec('Global defaults');
     gs.appendChild(numField('Keep history for (days, 0 = forever)', g.retentionDays, function (v) { g.retentionDays = v; persist(); pruneRetention(); }));
@@ -1350,6 +1393,7 @@
     resolveRecordInfo(rec).then(function () {
       var L = recordLabels(rec);
       var box = document.createElement('div');
+      box.className = 'was-root';
       box.style.cssText = 'background:#0b141a;color:#e9edef;width:520px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:13px system-ui';
       box.innerHTML = '<div style="padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0">' +
         '<b dir="auto">' + esc(L.who) + '</b> <span style="color:#8696a0" dir="auto">\u00b7 ' + esc(L.where) + '</span>' +
@@ -1619,7 +1663,7 @@
   }
   function showDebug() {
     if (dbg.el || !document.body) return;
-    var el = document.createElement('div'); el.id = 'wa-stealth-debug';
+    var el = document.createElement('div'); el.id = 'wa-stealth-debug'; el.className = 'was-root';
     el.style.cssText = 'position:fixed;right:12px;top:12px;width:620px;height:460px;min-width:320px;min-height:180px;max-width:98vw;max-height:96vh;resize:both;overflow:hidden;z-index:2147483646;background:#111b21;color:#e9edef;font:12px system-ui;border-radius:10px;box-shadow:0 6px 30px rgba(0,0,0,.6);display:flex;flex-direction:column;border:1px solid #2a3942';
     el.innerHTML =
       '<div data-dbg="drag" style="cursor:move;padding:6px 8px;display:flex;gap:6px;align-items:center;background:#202c33;user-select:none;touch-action:none">' +
@@ -2026,6 +2070,8 @@
 
   loadLogs();
   loadConfig();
+  applyTheme('light'); // user default = white; overridden below by the stored choice
+  idb.getSetting('theme').then(function (r) { applyTheme((r && r.v) || 'light'); });
   idb.getSetting('debug').then(function (r) { state.debug = !!(r && r.v); if (state.debug) whenBody(showDebug); });
   setTimeout(runAutoSnippets, 30000); // fallback if wa-js never reports ready
   waitForWPP(); observe();
