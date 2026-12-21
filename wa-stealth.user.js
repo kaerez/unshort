@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.9.0
+// @version      6.13.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -11,6 +11,7 @@
 // @run-at       document-start
 // @grant        none
 // @require      https://raw.githubusercontent.com/kaerez/unshort/main/wppconnect-wa.js
+// @require      https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth-tests.js
 // @license      Custom Source-Available & Commercial Dual License (see license notice below)
 // @copyright    2026, Erez Kalman
 // ==/UserScript==
@@ -83,7 +84,7 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.9.0';
+  var VERSION = '6.13.0';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -139,8 +140,8 @@
     }
   })();
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'document', 'sticker', 'gif'];
-  var state = { on: true, hooks: [], blocked: 0, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
-  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, [data-was-hdr], [data-was-stdl], [data-was-strules]';
+  var state = { on: true, hooks: [], hookRefs: [], blocked: 0, presenceBlocked: 0, testing: false, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 } };
+  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, #wa-stealth-menu, [data-was-hdr], [data-was-stdl], [data-was-strules]';
   function noop() {}
   function nowISO() { return new Date().toISOString(); }
   function fmt(ts) { var d = new Date(ts); return isNaN(d) ? String(ts) : d.toLocaleString('en-GB', { hour12: false }); }
@@ -185,6 +186,7 @@
     L + ' [style*="rgb(255, 138, 128)"]{color:#c0392b!important}',
     L + ' [style*="rgb(255, 209, 128)"]{color:#9a6a00!important}',
     L + ' [style*="rgb(255, 179, 186)"]{color:#b3261e!important}',
+    L + ' [style*="rgb(123, 216, 143)"]{color:#1e7e34!important}',
     // accent surfaces (green/red) keep white text
     L + ' [style*="rgb(18, 140, 74)"],' + L + ' [style*="rgb(0, 92, 75)"],' + L + ' [style*="rgb(241, 92, 109)"]{color:#ffffff!important}',
     // Ignored history rows: faint yellow in both themes
@@ -365,10 +367,13 @@
     if (gcap.status === false && kinds.status.disabled == null) kinds.status.disabled = true;
     if (gcap.channel === false && kinds.channel.disabled == null) kinds.channel.disabled = true;
     var cap = defaultCapture(); CATS.forEach(function (k) { if (gcap[k] != null) cap[k] = !!gcap[k]; });
+    var pr = v.presence || {};
     return {
       global: { retentionDays: Math.max(0, +g.retentionDays || 0), maxMediaMB: Math.max(0, +g.maxMediaMB || 0), capture: cap },
       kinds: kinds,
-      overrides: overrides
+      overrides: overrides,
+      // Presence: never announce "online" from Web (ghost) and hide typing / recording. Defaults on; both follow the stealth switch.
+      presence: { ghost: pr.ghost !== false, hideTyping: pr.hideTyping !== false }
     };
   }
   var config = normalizeConfig(null); // defaults until the stored config loads (capture everything)
@@ -680,24 +685,59 @@
       return Promise.all(jobs).then(function () { if (cleaned) log('stripped speculative edits from', cleaned, 'records'); return cleaned; });
     });
   }
-  // Enforce retention (days) and media size caps across stored history.
-  function pruneRetention() {
+  // Retention (days) and media size caps. planPrune() only looks; pruneRetention() applies the plan.
+  function planPrune() {
     return idb.all().then(function (all) {
-      var now = Date.now(), delIds = [], blobJobs = [];
+      var now = Date.now(), plan = { records: [], blobs: [], freedBytes: 0, byKind: {} };
       (all || []).forEach(function (m) {
-        var e = recCfg(m);
+        fillFromId(m);
+        var e = recCfg(m), k = recordKind(m) || 'unknown';
         if (e.retentionDays > 0) {
           var age = now - (recordSortKey(m) || toMs(m.seenAt));
-          if (age > e.retentionDays * 86400000) { delIds.push(m.id); return; }
+          if (age > e.retentionDays * 86400000) {
+            plan.records.push(m.id); plan.byKind[k] = (plan.byKind[k] || 0) + 1;
+            if (m.blob instanceof Blob) plan.freedBytes += m.blob.size;
+            return;
+          }
         }
-        if (m.blob instanceof Blob && e.maxMediaMB > 0 && m.blob.size > e.maxMediaMB * 1024 * 1024) {
-          blobJobs.push(withLock(m.id, function () {
-            return idb.get(m.id).then(function (rec) { if (!rec || !(rec.blob instanceof Blob)) return; var mb = recCfg(rec).maxMediaMB; if (mb > 0 && rec.blob.size > mb * 1024 * 1024) { rec.versions = (rec.versions || []).concat([{ text: 'blob dropped - over ' + mb + ' MB limit', at: nowISO(), kind: 'media-skipped' }]); rec.blob = null; return idb.put(rec); } });
-          }));
-        }
+        if (m.blob instanceof Blob && e.maxMediaMB > 0 && m.blob.size > e.maxMediaMB * 1024 * 1024) { plan.blobs.push(m.id); plan.freedBytes += m.blob.size; }
       });
-      return Promise.all([Promise.all(delIds.map(function (id) { return idb.del(id); })), Promise.all(blobJobs)])
-        .then(function () { if (delIds.length) log('retention pruned', delIds.length, 'records'); });
+      return plan;
+    });
+  }
+  function planText(plan) {
+    var kinds = Object.keys(plan.byKind).map(function (k) { return (KIND_LABELS[k] || k) + ': ' + plan.byKind[k]; }).join(', ');
+    return plan.records.length + ' entr' + (plan.records.length === 1 ? 'y' : 'ies') + ' past their retention' + (kinds ? ' (' + kinds + ')' : '') +
+      '\n' + plan.blobs.length + ' stored attachment' + (plan.blobs.length === 1 ? '' : 's') + ' over the size cap (text kept, file dropped)' +
+      '\nFrees about ' + fmtBytes(plan.freedBytes) + ' of stored media';
+  }
+  function pruneRetention(plan) {
+    // Only a real plan is used; anything else (e.g. a value passed along a promise chain) means "plan it now".
+    var given = plan && Array.isArray(plan.records) && Array.isArray(plan.blobs);
+    return (given ? Promise.resolve(plan) : planPrune()).then(function (p) {
+      var blobJobs = p.blobs.map(function (id) {
+        return withLock(id, function () {
+          return idb.get(id).then(function (rec) { if (!rec || !(rec.blob instanceof Blob)) return; var mb = recCfg(rec).maxMediaMB; if (mb > 0 && rec.blob.size > mb * 1024 * 1024) { rec.versions = (rec.versions || []).concat([{ text: 'blob dropped - over ' + mb + ' MB limit', at: nowISO(), kind: 'media-skipped' }]); rec.blob = null; return idb.put(rec); } });
+        });
+      });
+      return Promise.all([Promise.all(p.records.map(function (id) { return idb.del(id); })), Promise.all(blobJobs)])
+        .then(function () { return p.records.length ? idb.delEventsFor(p.records) : 0; })
+        .then(function () {
+          if (p.records.length || p.blobs.length) log('retention pruned', p.records.length, 'records,', p.blobs.length, 'oversize blobs');
+          if (panelEl && (p.records.length || p.blobs.length)) renderHistory();
+          return { deleted: p.records.length, blobsDropped: p.blobs.length, freedBytes: p.freedBytes };
+        });
+    });
+  }
+  // Manual "apply rules now": preview, confirm, prune, report.
+  function pruneNowInteractive(intro) {
+    return planPrune().then(function (plan) {
+      if (!plan.records.length && !plan.blobs.length) { waInfo((intro ? intro + '\n\n' : '') + 'Nothing to prune: every stored entry is within your retention and size rules.'); return null; }
+      return new Promise(function (res) {
+        waConfirm((intro ? intro + '\n\n' : '') + 'Apply retention and size rules now?\n\n' + planText(plan) + '\n\nThis cannot be undone. Export first if you want a copy.', function () {
+          pruneRetention(plan).then(function (r) { toast('Pruned ' + r.deleted + ' entries, dropped ' + r.blobsDropped + ' attachments'); res(r); });
+        });
+      });
     });
   }
   var MAINT_FLAG = 'maint_v66', maintenanceDone = false;
@@ -737,14 +777,23 @@
   // wa-js resolves its own exports by reading these module properties live, so hooking here also covers WPP.chat.markIsRead etc.
   function isFn(m, k) { try { return typeof m[k] === 'function'; } catch (e) { return false; } }
   function hasKey(m, k) { try { return k in m; } catch (e) { return false; } }
+  // Receipt targets block while stealth is on. Presence targets (prefix PRES.) block only when their own setting is on too.
+  function presenceGate(k) { return function () { return state.on && !!(config.presence && config.presence[k]); }; }
   var WA_TARGETS = [
     { id: 'chatRead', test: function (m) { return isFn(m, 'markChatRead') && (isFn(m, 'markStatusRead') || isFn(m, 'sendAddOnReadReceipts') || hasKey(m, 'prepareChatReadReceiptOrigins')); },
       fns: ['markChatRead', 'markEditedMsgsRead', 'markStatusRead', 'sendAddOnReadReceipts'] },
     { id: 'seen', test: function (m) { return isFn(m, 'sendSeen') && (isFn(m, 'markUnread') || hasKey(m, 'markUnseen')); },
       fns: ['sendSeen', 'sendSeenDebounced', 'markSeen'] },
     { id: 'played', test: function (m) { return isFn(m, 'markPlayed') && hasKey(m, 'canMarkPlayed'); },
-      fns: ['markPlayed'] }
+      fns: ['markPlayed'] },
+    // WhatsApp's Stream model announces "online" (markAvailable). Same condition wa-js uses (module exporting Stream).
+    { id: 'online', presence: true, test: function (m) { return !!m.Stream && isFn(m.Stream, 'markAvailable') && isFn(m.Stream, 'markUnavailable'); },
+      obj: function (m) { return m.Stream; }, fns: ['markAvailable'], gate: presenceGate('ghost') },
+    // ChatPresence: "typing..." and "recording audio..." indicators (wa-js finds it by markComposing).
+    { id: 'typing', presence: true, test: function (m) { return isFn(m, 'markComposing') && isFn(m, 'markRecording') && isFn(m, 'markPaused'); },
+      fns: ['markComposing', 'markRecording'], gate: presenceGate('hideTyping') }
   ];
+  var RECEIPT_TARGETS = WA_TARGETS.filter(function (t) { return !t.presence; });
   var waScanned = false, waScanCount = 0, WA_SCAN_MAX = 10;
   function waTargetsMissing() { return WA_TARGETS.some(function (t) { return !state.waMarkers[t.id]; }); }
   function hookWhatsAppModules() {
@@ -758,30 +807,45 @@
       WA_TARGETS.forEach(function (t) {
         if (!t.test(m)) return;
         state.waMarkers[t.id]++;
-        t.fns.forEach(function (n) { hookFn(m, n, 'WA.' + t.id); });
+        var obj = t.obj ? t.obj(m) : m;
+        t.fns.forEach(function (n) { hookFn(obj, n, (t.presence ? 'PRES.' : 'WA.') + t.id, t.gate); });
       });
     });
     waScanned = true;
-    var hit = WA_TARGETS.filter(function (t) { return state.waMarkers[t.id] > 0; }).length;
-    if (hit < WA_TARGETS.length) logW('WARNING: only ' + hit + '/' + WA_TARGETS.length + ' internal WhatsApp receipt modules found (scan ' + waScanCount + '/' + WA_SCAN_MAX + ')', state.waMarkers);
+    var hit = RECEIPT_TARGETS.filter(function (t) { return state.waMarkers[t.id] > 0; }).length;
+    if (hit < RECEIPT_TARGETS.length) logW('WARNING: only ' + hit + '/' + RECEIPT_TARGETS.length + ' internal WhatsApp receipt modules found (scan ' + waScanCount + '/' + WA_SCAN_MAX + ')', state.waMarkers);
+    var presMissing = WA_TARGETS.filter(function (t) { return t.presence && !state.waMarkers[t.id]; }).map(function (t) { return t.id; });
+    if (presMissing.length) logW('presence modules not found: ' + presMissing.join(', ') + ' (ghost / hide typing may not work)');
+    applyPresence();
   }
   function waHookCount() { return state.hooks.filter(function (h) { return h.indexOf('WA.') === 0; }).length; }
-  function hookFn(obj, name, path) {
+  function presHookCount() { return state.hooks.filter(function (h) { return h.indexOf('PRES.') === 0; }).length; }
+  // When ghost is active, drop any "online" state WhatsApp Web already announced (markUnavailable itself is never blocked).
+  function applyPresence() {
+    if (!(state.on && config.presence && config.presence.ghost)) return;
+    try { var ref = state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; })[0]; if (ref && typeof ref.obj.markUnavailable === 'function') ref.obj.markUnavailable(); } catch (e) { logW('markUnavailable failed', e); }
+  }
+  function hookFn(obj, name, path, gate) {
     try {
       if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
       // `in` first: reading an absent name on a wa-js namespace runs its lazy module search (and logs "not found").
       if (!(name in obj)) return;
       if (typeof obj[name] !== 'function' || obj[name].__waStealth) return;
-      var orig = obj[name];
+      var orig = obj[name], isPres = path.indexOf('PRES.') === 0;
+      var block = gate || function () { return state.on; };
       var wrapped = function () {
-        if (state.on) { state.blocked++; log('blocked', path + '.' + name); return Promise.resolve({ unreadCount: 0, wid: arguments[0] }); }
+        if (block()) {
+          if (isPres) { state.presenceBlocked++; if (state.presenceBlocked < 20 || state.presenceBlocked % 50 === 0) log('presence blocked', path + '.' + name, '(#' + state.presenceBlocked + ')'); }
+          else { state.blocked++; log('blocked', path + '.' + name); }
+          return Promise.resolve({ unreadCount: 0, wid: arguments[0] });
+        }
         return orig.apply(this, arguments);
       };
       wrapped.__waStealth = true;
       try { obj[name] = wrapped; } catch (e) {}
       if (obj[name] !== wrapped) { try { Object.defineProperty(obj, name, { value: wrapped, writable: true, configurable: true, enumerable: true }); } catch (e) {} }
       if (obj[name] !== wrapped) { logW('hook not writable', path + '.' + name); return; }
-      if (state.hooks.indexOf(path + '.' + name) < 0) state.hooks.push(path + '.' + name);
+      if (state.hooks.indexOf(path + '.' + name) < 0) { state.hooks.push(path + '.' + name); state.hookRefs.push({ obj: obj, name: name, path: path }); }
     } catch (e) { logE('hook failed', path, name, e); }
   }
   var eventsBound = false;
@@ -789,9 +853,9 @@
     if (eventsBound || !window.WPP || typeof window.WPP.on !== 'function') return;
     eventsBound = true;
     try {
-      window.WPP.on('chat.new_message', function (m) { state.counts.new++; recordMessage(m); });
-      window.WPP.on('chat.msg_edited', function (ev) { state.counts.edit++; recordEdit(ev); });
-      window.WPP.on('chat.msg_revoke', function (ev) { state.counts.revoke++; recordRevoke(ev); });
+      window.WPP.on('chat.new_message', function (m) { liveEvent('new', m); });
+      window.WPP.on('chat.msg_edited', function (ev) { liveEvent('edit', ev); });
+      window.WPP.on('chat.msg_revoke', function (ev) { liveEvent('revoke', ev); });
       log('history events bound: chat.new_message, chat.msg_edited, chat.msg_revoke');
     } catch (e) { logE('event bind failed', e); eventsBound = false; }
   }
@@ -979,7 +1043,7 @@
         clearTimeout(clickTimer);
         clickTimer = setTimeout(function () { window.waStealth.status(); showPanel(); }, 250);
       });
-      badgeEl.addEventListener('dblclick', function () { clearTimeout(clickTimer); state.badge = false; updateBadge(); log('badge hidden - waStealth.badge(true) to show'); });
+      badgeEl.addEventListener('dblclick', function () { clearTimeout(clickTimer); setBadge(false); log('badge hidden - Ctrl+Alt+W or waStealth.badge(true) to show'); });
       window.addEventListener('resize', function () { var r = badgeEl.getBoundingClientRect(), p = clampPos(r.left, r.top); badgeEl.style.left = p.x + 'px'; badgeEl.style.top = p.y + 'px'; });
     }
     if (!state.badge) { badgeEl.style.display = 'none'; return; }
@@ -991,7 +1055,7 @@
     badgeEl.style.border = '2px solid ' + ring;
     badgeEl.style.fontSize = '20px';
     badgeEl.textContent = '\uD83D\uDE0E';
-    badgeEl.title = 'WAS - WhatsApp Stealth\n' + (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ' \u2014 ' + waHookCount() + ' WhatsApp + ' + (state.hooks.length - waHookCount()) + ' wa-js hooks, ' + state.blocked + ' receipts blocked' : 'WARNING: WhatsApp receipt functions NOT hooked')) + (instance.duplicates ? '\nWARNING: ' + (instance.duplicates + 1) + ' copies of WAS are installed - remove the extra one in Tampermonkey' : '') + '\nClick: history \u00b7 Drag: move \u00b7 Double-click: hide';
+    badgeEl.title = 'WAS - WhatsApp Stealth\n' + (!state.on ? 'Stealth OFF' : (ok ? 'Stealth ON v' + VERSION + ' \u2014 ' + waHookCount() + ' WhatsApp + ' + (state.hooks.length - waHookCount()) + ' wa-js hooks, ' + state.blocked + ' receipts blocked' + (presHookCount() ? '\nPresence: ' + (config.presence.ghost ? 'ghost' : 'normal') + (config.presence.hideTyping ? ', typing hidden' : '') : '') : 'WARNING: WhatsApp receipt functions NOT hooked')) + (instance.duplicates ? '\nWARNING: ' + (instance.duplicates + 1) + ' copies of WAS are installed - remove the extra one in Tampermonkey' : '') + '\nClick: history \u00b7 Drag: move \u00b7 Double-click: hide';
   }
 
   // ---------- Names: saved name, WhatsApp display name, number, group subject ----------
@@ -1106,7 +1170,7 @@
   var CAT_OPTS = [['text', 'Text'], ['image', 'Images'], ['video', 'Video'], ['voice', 'Voice / audio'], ['document', 'Documents'], ['sticker', 'Stickers']];
   var KIND_OPTS = KINDS.map(function (k) { return [k, KIND_LABELS[k]]; });
   function defaultFilters() { return { show: ['deleted', 'edited', 'media'], kind: KINDS.slice(), cat: CATS.slice(), ignored: 'hide', q: '', from: '', to: '' }; }
-  var hf = defaultFilters(), hfLoaded = false, histLimit = 200, histToken = 0;
+  var hf = defaultFilters(), hfLoaded = false, histToken = 0;
   function saveFilters() { idb.putSetting('historyFilters', { show: hf.show, kind: hf.kind, cat: hf.cat, ignored: hf.ignored }); }
   function loadFilters() {
     if (hfLoaded) return Promise.resolve(hf);
@@ -1190,12 +1254,12 @@
         '<label><input type="radio" name="was-ign" value="show"> show</label>' +
         '<label><input type="radio" name="was-ign" value="only"> only ignored</label></div>' +
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
-      '<button id="was-export" title="Exports every entry matching the current filters" style="' + PBTN + '">Export filtered</button><button id="was-export-all" style="' + PBTN + '">Export all</button><button id="was-import" style="' + PBTN + '">Import</button>' +
-      '<button id="was-refresh" style="' + PBTN + '">Refresh</button><button id="was-del-filtered" title="Deletes every entry matching the current filters" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete filtered</button><button id="was-clear" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete all</button>' +
+      '<button id="was-export" title="Export every entry matching the current filters (JSON, HTML, Markdown, Excel)" style="' + PBTN + '">Export filtered \u25BE</button><button id="was-export-all" style="' + PBTN + '">Export all</button><button id="was-import" style="' + PBTN + '">Import</button>' +
+      '<button id="was-refresh" style="' + PBTN + '">Refresh</button><button id="was-prune" title="Apply retention and size rules now (shows what would be removed first)" style="' + PBTN + '">Prune\u2026</button><button id="was-del-filtered" title="Deletes every entry matching the current filters" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete filtered</button><button id="was-clear" style="' + PBTN + ';background:#5a1f26;color:#ffb3ba">Delete all</button>' +
       '<label style="align-self:center;margin-left:auto;color:#8696a0" title="Console, DOM inspector, JS"><input type="checkbox" id="was-debug"> Debug</label>' +
       '<input type="file" id="was-file" accept=".json,application/json" style="display:none"></div>' +
-      '<div style="color:#667;margin:2px 0 6px">Click a chat name to open the chat \u00b7 click a message to jump to it \u00b7 \u2699 edits the capture / ignore rules for that chat.</div>' +
-      '<div id="was-count" style="color:#8696a0;margin:4px 0"></div><div id="was-list">loading\u2026</div><div id="was-more" style="margin-top:8px"></div></div>';
+      '<div style="color:#667;margin:2px 0 6px">Click a chat name to open the chat \u00b7 click a message to jump to it \u00b7 \u2699 rules for that chat \u00b7 export = that whole chat.</div>' +
+      '<div id="was-count" style="color:#8696a0;margin:4px 0"></div><div id="was-list">loading\u2026</div></div>';
     document.body.appendChild(panelEl);
     shieldKeys(panelEl);
     idb.getSetting('panelPos').then(function (r) {
@@ -1224,13 +1288,16 @@
     panelEl.querySelector('#was-settings').onclick = showSettingsPanel;
     panelEl.querySelector('#was-statuspanel').onclick = showStatusPanel;
     panelEl.querySelector('#was-refresh').onclick = renderHistory;
+    panelEl.querySelector('#was-prune').onclick = function () { pruneNowInteractive(); };
     updateThemeChips();
     window.addEventListener('resize', clampPanel);
     var dcb = panelEl.querySelector('#was-debug');
     dcb.checked = state.debug;
     dcb.onchange = function () { setDebug(dcb.checked); };
     var qTimer = null;
-    var changed = function (persist) { histLimit = 200; if (persist) saveFilters(); clearTimeout(qTimer); qTimer = setTimeout(renderHistory, 150); };
+    var changed = function (persist) { if (persist) saveFilters(); clearTimeout(qTimer); qTimer = setTimeout(renderHistory, 150); };
+    panelEl.querySelector('#was-list').addEventListener('click', onListClick);
+    panelEl.addEventListener('scroll', virtSchedule, { passive: true });
     var host = panelEl;
     loadFilters().then(function () {
       if (panelEl !== host) return;
@@ -1254,13 +1321,8 @@
     });
     // Bulk actions always recompute the filter at click time, so they act on exactly what the list shows (all matches).
     panelEl.querySelector('#was-export').onclick = function () {
-      filterRecords().then(function (r) {
-        if (!r.msgs.length) return toast('Nothing matches the current filters');
-        var ids = {}; r.msgs.forEach(function (m) { ids[m.id] = 1; });
-        return idb.events().then(function (evs) {
-          return exportRecords(r.msgs, (evs || []).filter(function (e) { return ids[e.id] || ids['media:' + e.id]; }), 'filtered');
-        }).then(function () { toast('Exported ' + r.msgs.length + ' filtered entries'); });
-      });
+      var btn = this;
+      exportMenu(btn, 'Export filtered entries', function () { return filterRecords().then(function (r) { return r.msgs; }); }, 'filtered', filterSummary());
     };
     panelEl.querySelector('#was-export-all').onclick = function () { window.waStealth.exportHistory(); };
     panelEl.querySelector('#was-del-filtered').onclick = function () {
@@ -1282,7 +1344,7 @@
     panelEl.querySelector('#was-import').onclick = function () { file.click(); };
     file.onchange = function () {
       var f = file.files[0]; file.value = '';
-      if (f) importHistory(f).then(function (r) { waInfo('Import done: ' + r.summary + '.'); renderHistory(); }).catch(function (e) { waInfo('Import failed: ' + e.message); });
+      if (f) importHistory(f).then(function (r) { renderHistory(); return offerPruneAfterImport('Import done: ' + r.summary + '.'); }).catch(function (e) { waInfo('Import failed: ' + e.message); });
     };
   }
   function filterSummary() {
@@ -1325,6 +1387,264 @@
     });
   }
 
+  // ---------- Readable exports: HTML, Markdown, Excel (xlsx) ----------
+  // Everything here is dependency-free. Message text is attacker-controlled: HTML escapes all of it and ships a CSP that
+  // blocks scripts; xlsx stores every text value as an inline string (never a formula), with invalid XML characters removed.
+  function plain(s) { return String(s == null ? '' : s).replace(/[\u2066-\u2069]/g, ''); }
+  function fmtStamp(ms) { var d = new Date(toMs(ms)); if (isNaN(d) || !toMs(ms)) return ''; var p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()); }
+  function fmtBytes(n) { n = +n || 0; return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+  function textVersions(m) { return (m.versions || []).filter(function (v) { return v && v.kind !== 'media' && v.kind !== 'media-skipped'; }); }
+  // One plain object per record, grouped and labelled, shared by every readable format.
+  function entryViews(msgs) {
+    var jids = {};
+    msgs.forEach(function (m) { fillFromId(m); if (m.chatId) jids[m.chatId] = 1; if (m.author) jids[m.author] = 1; });
+    return Promise.all(Object.keys(jids).map(resolveInfo)).then(function () {
+      var groups = {}, order = [];
+      msgs.forEach(function (m) {
+        var key = recordKey(m) || m.chatId || '(unknown chat)', kind = recordKind(m);
+        if (!groups[key]) { groups[key] = { key: key, kind: kind, title: plain(m.chatId ? keyLabel(key) : 'Unknown chat'), items: [] }; order.push(key); }
+        var L = recordLabels(m), vs = textVersions(m), skip = (m.versions || []).filter(function (v) { return v && v.kind === 'media-skipped'; })[0];
+        var authorJid = m.author || (kind === 'dm' ? m.chatId : '');
+        groups[key].items.push({
+          id: String(m.id), kind: kind, chat: groups[key].title, who: plain(L.who), number: authorJid ? (infoOf(authorJid).number || '') : '',
+          sent: toMs(m.ts), seen: toMs(m.seenAt), deleted: toMs(m.deletedAt), edited: toMs(m.editedAt),
+          type: msgCategory(m), waType: m.waType || m.type || '', ignored: isIgnored(m),
+          text: plain(m.text || (vs.length ? vs[vs.length - 1].text : '')), original: plain(vs.length ? vs[0].text : ''),
+          versions: vs.map(function (v) { return { kind: v.kind, at: toMs(v.at), text: plain(v.text) }; }),
+          blob: m.blob instanceof Blob ? m.blob : null, mime: (m.blob && m.blob.type) || (isMediaRecord(m) ? m.type : '') || '',
+          mediaNote: m.blob instanceof Blob ? fmtBytes(m.blob.size) : (skip ? plain(skip.text) : (isMediaRecord(m) ? 'media not stored' : ''))
+        });
+      });
+      var out = order.map(function (k) { var g = groups[k]; g.items.sort(function (a, b) { return (a.sent || a.seen) - (b.sent || b.seen); }); return g; });
+      out.sort(function (a, b) { return a.title.localeCompare(b.title); });
+      return out;
+    });
+  }
+  function flagText(e) { return [e.deleted ? 'deleted ' + fmtStamp(e.deleted) : '', e.edited ? 'edited ' + fmtStamp(e.edited) : '', e.ignored ? 'ignored' : ''].filter(Boolean).join(', '); }
+
+  // --- Markdown ---
+  function mdEsc(s) { return plain(s).replace(/([\\`*_{}\[\]<>#|])/g, '\\$1').replace(/\r?\n/g, '  \n'); }
+  function buildMarkdown(groups, meta) {
+    var out = ['# ' + mdEsc(meta.title), '', '_' + mdEsc(meta.count + ' entries \u00b7 exported ' + fmtStamp(Date.now()) + ' \u00b7 WAS v' + VERSION) + '_', ''];
+    if (meta.filters) out.push('<details><summary>Filters</summary>', '', '```', plain(meta.filters).replace(/```/g, "'''"), '```', '', '</details>', '');
+    groups.forEach(function (g) {
+      out.push('## ' + mdEsc(g.title) + ' \u2014 ' + (KIND_LABELS[g.kind] || 'unknown') + ' (' + g.items.length + ')', '');
+      g.items.forEach(function (e) {
+        var head = '- **' + mdEsc(e.who) + '** \u00b7 ' + (e.sent ? fmtStamp(e.sent) : 'time unknown') + (flagText(e) ? ' \u00b7 _' + mdEsc(flagText(e)) + '_' : '');
+        out.push(head);
+        if (e.versions.length > 1) e.versions.forEach(function (v) { out.push('  - ' + mdEsc(v.kind) + ' ' + fmtStamp(v.at) + ': ' + mdEsc(v.text)); });
+        else if (e.text) out.push('  > ' + mdEsc(e.text));
+        if (e.mediaNote) out.push('  - ' + mdEsc(e.type) + (e.mime ? ' (' + mdEsc(e.mime) + ')' : '') + ': ' + mdEsc(e.mediaNote));
+      });
+      out.push('');
+    });
+    return out.join('\n');
+  }
+
+  // --- HTML (self-contained, script-free) ---
+  function buildHtml(groups, meta, opts) {
+    opts = opts || {};
+    var jobs = [];
+    groups.forEach(function (g) { g.items.forEach(function (e) { if (opts.embed && e.blob) jobs.push(blobToDataURL(e.blob).then(function (u) { e._data = u; }, function () { e._data = ''; })); }); });
+    return Promise.all(jobs).then(function () {
+      var h = [];
+      h.push('<!doctype html><html lang="en"><head><meta charset="utf-8">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; media-src data:; style-src \'unsafe-inline\'">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + esc(meta.title) + '</title><style>',
+        ':root{color-scheme:light dark;--bg:#fff;--fg:#111b21;--mut:#667781;--card:#f6f8fa;--bd:#d7dde3;--del:#c0392b;--ed:#9a6a00;--ign:#fff7d1;--acc:#128c4a}',
+        '@media(prefers-color-scheme:dark){:root{--bg:#0b141a;--fg:#e9edef;--mut:#8696a0;--card:#111b21;--bd:#2a3942;--del:#ff8a80;--ed:#ffd180;--ign:rgba(255,214,90,.10)}}',
+        'body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}main{max-width:900px;margin:0 auto;padding:16px}',
+        'header{border-bottom:1px solid var(--bd);margin-bottom:12px;padding-bottom:8px}h1{font-size:20px;margin:0 0 4px}.mut{color:var(--mut)}',
+        'nav ul{columns:2;padding-left:18px}nav a{color:var(--acc)}h2{font-size:16px;margin:24px 0 8px;padding-top:8px;border-top:1px solid var(--bd)}',
+        'article{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;margin:6px 0}article.ign{background:var(--ign)}',
+        '.meta{font-size:12px;color:var(--mut)}.meta b{color:var(--fg)}.del{color:var(--del);font-weight:600}.ed{color:var(--ed);font-weight:600}',
+        '.v{white-space:pre-wrap;word-break:break-word;margin:4px 0}.vk{font-size:11px;color:var(--mut)}img,video{max-width:100%;max-height:480px;border-radius:6px;display:block;margin-top:6px}',
+        'details pre{white-space:pre-wrap;background:var(--card);padding:8px;border-radius:6px}',
+        '</style></head><body><main>');
+      h.push('<header><h1>' + esc(meta.title) + '</h1><div class="mut">' + esc(meta.count + ' entries \u00b7 ' + groups.length + ' chats \u00b7 exported ' + fmtStamp(Date.now()) + ' \u00b7 WAS v' + VERSION) + '</div>' +
+        (meta.filters ? '<details><summary class="mut">Filters</summary><pre>' + esc(meta.filters) + '</pre></details>' : '') + '</header>');
+      if (groups.length > 1) h.push('<nav><ul>' + groups.map(function (g, i) { return '<li><a href="#c' + i + '" dir="auto">' + esc(g.title) + '</a> <span class="mut">(' + g.items.length + ')</span></li>'; }).join('') + '</ul></nav>');
+      groups.forEach(function (g, i) {
+        h.push('<section id="c' + i + '"><h2 dir="auto">' + esc(g.title) + ' <span class="mut">\u00b7 ' + esc(KIND_LABELS[g.kind] || 'unknown') + ' \u00b7 ' + g.items.length + '</span></h2>');
+        g.items.forEach(function (e) {
+          var media = '';
+          if (e._data) {
+            if (/^image\//.test(e.mime)) media = '<img alt="' + esc(e.type) + '" src="' + e._data + '">';
+            else if (/^video\//.test(e.mime)) media = '<video controls src="' + e._data + '"></video>';
+            else if (/^audio\//.test(e.mime)) media = '<audio controls src="' + e._data + '"></audio>';
+            else media = '<a download="' + esc(e.id.replace(/[^\w.-]/g, '_')) + '" href="' + e._data + '">Download ' + esc(e.type) + ' (' + esc(e.mime) + ')</a>';
+          } else if (e.mediaNote) media = '<div class="mut">' + esc(e.type + (e.mime ? ' (' + e.mime + ')' : '') + ': ' + e.mediaNote + (e.blob && !opts.embed ? ' \u2014 not embedded' : '')) + '</div>';
+          var body = e.versions.length > 1
+            ? e.versions.map(function (v) { return '<div class="v" dir="auto"><span class="vk">' + esc(v.kind + ' ' + fmtStamp(v.at)) + '</span><br>' + esc(v.text) + '</div>'; }).join('')
+            : (e.text ? '<div class="v" dir="auto">' + esc(e.text) + '</div>' : '');
+          h.push('<article class="' + (e.ignored ? 'ign' : '') + '"><div class="meta"><b dir="auto">' + esc(e.who) + '</b>' + (e.number ? ' \u00b7 +' + esc(e.number) : '') +
+            ' \u00b7 ' + esc(e.sent ? fmtStamp(e.sent) : 'time unknown') +
+            (e.deleted ? ' \u00b7 <span class="del">Deleted ' + esc(fmtStamp(e.deleted)) + '</span>' : '') +
+            (e.edited ? ' \u00b7 <span class="ed">Edited ' + esc(fmtStamp(e.edited)) + '</span>' : '') +
+            (e.ignored ? ' \u00b7 ignored' : '') + '</div>' + body + media + '</article>');
+        });
+        h.push('</section>');
+      });
+      h.push('</main></body></html>');
+      return h.join('\n');
+    });
+  }
+
+  // --- XLSX writer (stored zip, inline strings, real date cells) ---
+  var CRC_TABLE = null;
+  function crc32(bytes) {
+    if (!CRC_TABLE) { CRC_TABLE = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; CRC_TABLE[n] = c >>> 0; } }
+    var crc = 0xFFFFFFFF; for (var i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+  function zipStore(files) { // files: [{name, data: string|Uint8Array}] -> Blob (method 0 = stored)
+    var enc = new TextEncoder(), parts = [], central = [], offset = 0, d = new Date();
+    var dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    files.forEach(function (f) {
+      var name = enc.encode(f.name), data = typeof f.data === 'string' ? enc.encode(f.data) : f.data, crc = crc32(data);
+      var lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
+      lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true); lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+      lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+      parts.push(new Uint8Array(lh.buffer), name, data);
+      var ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
+      ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+      ch.setUint16(28, name.length, true); ch.setUint16(30, 0, true); ch.setUint16(32, 0, true); ch.setUint16(34, 0, true); ch.setUint16(36, 0, true); ch.setUint32(38, 0, true); ch.setUint32(42, offset, true);
+      central.push(new Uint8Array(ch.buffer), name);
+      offset += 30 + name.length + data.length;
+    });
+    var csize = central.reduce(function (a, p) { return a + p.length; }, 0);
+    var end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, csize, true); end.setUint32(16, offset, true);
+    return new Blob(parts.concat(central, [new Uint8Array(end.buffer)]), { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+  function xmlText(s) {
+    s = String(s == null ? '' : s).replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\uD800-\uDBFF\uDC00-\uDFFF]/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '$1');
+    if (s.length > 32760) s = s.slice(0, 32760) + '\u2026'; // Excel's per-cell limit is 32767
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function colName(i) { var s = ''; i++; while (i > 0) { var m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
+  function excelDate(ms) { var d = new Date(ms); return (ms - d.getTimezoneOffset() * 60000) / 86400000 + 25569; } // local time serial
+  // sheets: [{ name, cols: [{h, w, t: 'date'|'num'|'text'}], rows: [[...]] }]
+  function buildXlsxBlob(sheets) {
+    var files = [];
+    var sheetXml = function (sh) {
+      var x = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>',
+        '<cols>' + sh.cols.map(function (c, i) { return '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + (c.w || 14) + '" customWidth="1"/>'; }).join('') + '</cols><sheetData>'];
+      x.push('<row r="1">' + sh.cols.map(function (c, i) { return '<c r="' + colName(i) + '1" t="inlineStr" s="1"><is><t>' + xmlText(c.h) + '</t></is></c>'; }).join('') + '</row>');
+      sh.rows.forEach(function (row, ri) {
+        var r = ri + 2, cells = [];
+        row.forEach(function (v, ci) {
+          var ref = colName(ci) + r, t = sh.cols[ci].t;
+          if (v === '' || v == null) return;
+          if (t === 'date') { if (+v > 0) cells.push('<c r="' + ref + '" s="2"><v>' + excelDate(+v).toFixed(8) + '</v></c>'); return; }
+          if (t === 'num' && isFinite(v)) { cells.push('<c r="' + ref + '"><v>' + (+v) + '</v></c>'); return; }
+          cells.push('<c r="' + ref + '" t="inlineStr" s="3"><is><t xml:space="preserve">' + xmlText(v) + '</t></is></c>');
+        });
+        x.push('<row r="' + r + '">' + cells.join('') + '</row>');
+      });
+      x.push('</sheetData>');
+      if (sh.rows.length) x.push('<autoFilter ref="A1:' + colName(sh.cols.length - 1) + (sh.rows.length + 1) + '"/>');
+      x.push('<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>');
+      return x.join('');
+    };
+    files.push({ name: '[Content_Types].xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      sheets.map(function (s, i) { return '<Override PartName="/xl/worksheets/sheet' + (i + 1) + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'; }).join('') +
+      '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>' });
+    files.push({ name: '_rels/.rels', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>' });
+    files.push({ name: 'docProps/core.xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>WAS export</dc:title><dc:creator>WAS - WhatsApp Stealth ' + VERSION + '</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">' + new Date().toISOString().replace(/\.\d+Z$/, 'Z') + '</dcterms:created></cp:coreProperties>' });
+    files.push({ name: 'xl/workbook.xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>' +
+      sheets.map(function (s, i) { return '<sheet name="' + xmlText(s.name.replace(/[\\\/?*\[\]:]/g, ' ').slice(0, 31)).replace(/"/g, '&quot;') + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>'; }).join('') + '</sheets>' +
+      '<definedNames>' + sheets.map(function (s, i) { return s.rows.length ? '<definedName name="_xlnm._FilterDatabase" localSheetId="' + i + '" hidden="1">\'' + xmlText(s.name.slice(0, 31)).replace(/'/g, "''") + '\'!$A$1:$' + colName(s.cols.length - 1) + '$' + (s.rows.length + 1) + '</definedName>' : ''; }).join('') + '</definedNames></workbook>' });
+    files.push({ name: 'xl/_rels/workbook.xml.rels', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      sheets.map(function (s, i) { return '<Relationship Id="rId' + (i + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>'; }).join('') +
+      '<Relationship Id="rId' + (sheets.length + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' });
+    files.push({ name: 'xl/styles.xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts>' +
+      '<fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>' +
+      '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE7EBEF"/><bgColor indexed="64"/></patternFill></fill></fills>' +
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>' });
+    sheets.forEach(function (s, i) { files.push({ name: 'xl/worksheets/sheet' + (i + 1) + '.xml', data: sheetXml(s) }); });
+    return zipStore(files);
+  }
+  function buildXlsx(groups) {
+    var msgs = [], vers = [];
+    groups.forEach(function (g) {
+      g.items.forEach(function (e) {
+        msgs.push([e.chat, KIND_LABELS[e.kind] || '', e.who, e.number ? '+' + e.number : '', e.sent, e.deleted, e.edited, e.type, e.text, e.original, e.versions.length,
+          e.mediaNote ? (e.mime ? e.mime + ' \u00b7 ' : '') + e.mediaNote : '', e.ignored ? 'yes' : '', e.id]);
+        e.versions.forEach(function (v, i) { vers.push([e.id, e.chat, e.who, i + 1, v.kind, v.at, v.text]); });
+      });
+    });
+    return buildXlsxBlob([
+      { name: 'Messages', rows: msgs, cols: [{ h: 'Chat', w: 26 }, { h: 'Kind', w: 10 }, { h: 'Sender', w: 26 }, { h: 'Sender number', w: 16 }, { h: 'Sent', w: 19, t: 'date' },
+        { h: 'Deleted at', w: 19, t: 'date' }, { h: 'Edited at', w: 19, t: 'date' }, { h: 'Type', w: 10 }, { h: 'Current text', w: 50 }, { h: 'Original text', w: 50 },
+        { h: 'Versions', w: 9, t: 'num' }, { h: 'Media', w: 24 }, { h: 'Ignored', w: 8 }, { h: 'Record ID', w: 40 }] },
+      { name: 'Versions', rows: vers, cols: [{ h: 'Record ID', w: 40 }, { h: 'Chat', w: 26 }, { h: 'Sender', w: 26 }, { h: '#', w: 5, t: 'num' }, { h: 'Kind', w: 14 }, { h: 'At', w: 19, t: 'date' }, { h: 'Text', w: 60 }] }
+    ]);
+  }
+  function exportEventsFor(msgs) {
+    var ids = {}; msgs.forEach(function (m) { ids[m.id] = 1; ids[String(m.id).replace(/^media:/, '')] = 1; });
+    return idb.events().then(function (evs) { return (evs || []).filter(function (e) { return ids[e.id]; }); });
+  }
+  var EXPORT_FORMATS = [['json', 'JSON (backup, re-importable)'], ['html', 'HTML transcript'], ['md', 'Markdown transcript'], ['xlsx', 'Excel (.xlsx)']];
+  // Export a set of records in one format. label goes into the file name; meta.title/filters into the document.
+  function exportAs(fmt, msgs, label, meta, opts) {
+    meta = meta || {}; opts = opts || {};
+    if (!msgs.length) { toast('Nothing to export'); return Promise.resolve(null); }
+    var name = 'wa-stealth-' + (label || 'export').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) + '-' + Date.now();
+    if (fmt === 'json') return exportEventsFor(msgs).then(function (evs) { return exportRecords(msgs, evs, label); });
+    return entryViews(msgs).then(function (groups) {
+      meta.count = msgs.length; meta.title = meta.title || 'WAS export';
+      if (fmt === 'md') { saveBlob(new Blob([buildMarkdown(groups, meta)], { type: 'text/markdown;charset=utf-8' }), name + '.md'); return groups; }
+      if (fmt === 'xlsx') { saveBlob(buildXlsx(groups), name + '.xlsx'); return groups; }
+      return buildHtml(groups, meta, opts).then(function (html) { saveBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), name + '.html'); return groups; });
+    }).then(function (r) { log('exported', msgs.length, 'entries as', fmt); return r; });
+  }
+  // Small anchored menu (closes on outside click or Escape).
+  function popMenu(anchor, title, items, extra) {
+    var old = document.getElementById('wa-stealth-menu'); if (old && old.__close) old.__close();
+    var m = document.createElement('div'); m.id = 'wa-stealth-menu'; m.className = 'was-root';
+    m.style.cssText = 'position:fixed;z-index:2147483647;background:#111b21;color:#e9edef;border:1px solid #2a3942;border-radius:8px;padding:6px;min-width:220px;box-shadow:0 6px 24px rgba(0,0,0,.4);font:12px system-ui';
+    if (title) { var t = document.createElement('div'); t.style.cssText = 'color:#8696a0;padding:2px 6px 6px'; t.textContent = title; m.appendChild(t); }
+    items.forEach(function (it) {
+      var b = document.createElement('div'); b.textContent = it[1]; b.style.cssText = 'padding:6px 8px;border-radius:6px;cursor:pointer';
+      b.onmouseenter = function () { b.style.background = '#2a3942'; }; b.onmouseleave = function () { b.style.background = ''; };
+      b.onclick = function () { close(); it[2](); };
+      m.appendChild(b);
+    });
+    if (extra) m.appendChild(extra);
+    document.body.appendChild(m); shieldKeys(m);
+    var r = anchor.getBoundingClientRect(), mr = m.getBoundingClientRect();
+    m.style.left = Math.max(6, Math.min(innerWidth - mr.width - 6, r.left)) + 'px';
+    m.style.top = (r.bottom + 4 + mr.height > innerHeight ? Math.max(6, r.top - mr.height - 4) : r.bottom + 4) + 'px';
+    function outside(e) { if (!m.contains(e.target) && e.target !== anchor) close(); }
+    function key(e) { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } }
+    function close() { m.remove(); document.removeEventListener('mousedown', outside, true); document.removeEventListener('keydown', key, true); }
+    m.__close = close;
+    setTimeout(function () { document.addEventListener('mousedown', outside, true); }, 0);
+    document.addEventListener('keydown', key, true);
+    return m;
+  }
+  function exportMenu(anchor, title, getRecords, label, filtersText) {
+    var wrap = document.createElement('label'); wrap.style.cssText = 'display:flex;gap:6px;align-items:center;padding:6px 8px;border-top:1px solid #2a3942;margin-top:4px;color:#8696a0';
+    var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = prefs.exportEmbed !== false;
+    wrap.appendChild(cb); wrap.appendChild(document.createTextNode('HTML: embed stored media (larger file)'));
+    popMenu(anchor, title, EXPORT_FORMATS.map(function (f) {
+      return [f[0], f[1], function () {
+        Promise.resolve(getRecords()).then(function (msgs) {
+          return exportAs(f[0], msgs, label, { title: title.replace(/^Export /, 'WAS \u2014 '), filters: filtersText }, { embed: cb.checked })
+            .then(function (r) { if (r) toast('Exported ' + msgs.length + ' entries (' + f[0].toUpperCase() + ')'); });
+        }).catch(function (e) { logE('export failed', e); waInfo('Export failed: ' + (e && e.message || e)); });
+      }];
+    }), wrap);
+  }
+  // Every captured record of one chat (or one contact's statuses), regardless of the current filters.
+  function chatRecords(key) { return idb.all().then(function (all) { (all || []).forEach(fillFromId); return (all || []).filter(function (m) { return (recordKey(m) || m.chatId) === key; }).sort(function (a, b) { return recordSortKey(a) - recordSortKey(b); }); }); }
+
   function recordDay(m) { return localDay(toMs(m.deletedAt) || toMs(m.editedAt) || toMs(m.ts) || toMs(m.seenAt)); }
   function recordSortKey(m) { return toMs(m.deletedAt) || toMs(m.editedAt) || toMs(m.ts) || toMs(m.seenAt); }
   // What a record is, for the "Show" filter. A record can be several (an edited message later deleted).
@@ -1335,15 +1655,18 @@
     return f;
   }
   // The single source of truth for "what the list shows": used by the list and by every bulk action.
-  function filterRecords() {
-    var show = hf.show, kinds = hf.kind, cats = hf.cat, ign = hf.ignored;
-    var q = String(hf.q || '').trim().toLowerCase(), from = hf.from, to = hf.to;
+  // opts.filters / opts.records let the self-test run the exact same engine on synthetic data.
+  function filterRecords(opts) {
+    opts = opts || {};
+    var f = opts.filters || hf;
+    var show = f.show, kinds = f.kind, cats = f.cat, ign = f.ignored;
+    var q = String(f.q || '').trim().toLowerCase(), from = f.from, to = f.to;
     var allKinds = kinds.length === KINDS.length, allCats = cats.length === CATS.length;
-    return idb.all().then(function (all) {
+    return (opts.records ? Promise.resolve(opts.records) : idb.all()).then(function (all) {
       (all || []).forEach(fillFromId); // display-time repair; backfillAll() persists it
       var msgs = (all || []).filter(function (m) {
-        var f = recordFlags(m);
-        if (!show.some(function (k) { return f[k]; })) return false;
+        var fl = recordFlags(m);
+        if (!show.some(function (k) { return fl[k]; })) return false;
         var k = recordKind(m);
         if (!allKinds && (!k || kinds.indexOf(k) < 0)) return false;
         if (!allCats && cats.indexOf(msgCategory(m)) < 0) return false;
@@ -1374,6 +1697,54 @@
     });
   }
   var LINK = 'cursor:pointer;color:#8ab4f8;text-decoration:underline dotted';
+  // ----- Virtualized history list: only rows near the viewport are in the DOM; heights are measured and cached. -----
+  var virt = null, virtRaf = 0;
+  function rowHtml(m, L, i) {
+    var ignored = isIgnored(m);
+    var h = '<div class="was-row' + (ignored ? ' was-ign' : '') + '" data-i="' + i + '" style="border-top:1px solid #333;padding:6px 6px">' +
+      '<span style="float:right;margin-left:8px">' + (ignored ? '<span style="color:#ffd180;font-weight:600;margin-right:4px">ignored</span>' : '') +
+      '<span style="cursor:pointer;color:#ffd180" data-act="ignore">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
+      '<span style="cursor:pointer;color:#8ab4f8" data-act="rules" title="Capture / ignore rules for this chat">\u2699</span> ' +
+      '<span style="cursor:pointer;color:#8ab4f8" data-act="export" title="Export this whole chat (all captured entries)">export</span> ' +
+      (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-act="media">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-act="dl">download</span> ' : '') +
+      '<span style="cursor:pointer;color:#8ab4f8" data-act="copy">copy</span> ' +
+      '<span style="cursor:pointer;color:#ff8a80" data-act="del">delete</span></span>' +
+      '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
+      (L.canOpen ? '<span style="' + LINK + '" data-act="jump-chat" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
+      (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
+      (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
+      (m.ts ? '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>' : '') +
+      '<div ' + (L.canOpen ? 'data-act="jump-msg" style="cursor:pointer" title="Jump to this message in WhatsApp"' : '') + '>';
+    (m.versions || []).forEach(function (v) { var vt = String(v.text || ''); if (vt.length > 300) vt = vt.slice(0, 300) + '...'; h += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(vt) + '</div>'; });
+    return h + '</div><div style="clear:both"></div></div>';
+  }
+  function virtSchedule() { if (virtRaf) return; virtRaf = requestAnimationFrame(function () { virtRaf = 0; virtUpdate(false); }); }
+  function virtUpdate(force) {
+    if (!panelEl || !virt) return;
+    var list = panelEl.querySelector('#was-list'); if (!list) return;
+    var n = virt.msgs.length;
+    if (!n) { list.textContent = 'No entries match. Only messages seen while the script runs are captured.'; return; }
+    var top = list.querySelector('[data-vtop]'), rows = list.querySelector('[data-vrows]'), bot = list.querySelector('[data-vbot]');
+    if (!rows) { list.innerHTML = '<div data-vtop></div><div data-vrows></div><div data-vbot></div>'; top = list.firstChild; rows = top.nextSibling; bot = rows.nextSibling; force = true; }
+    var est = virt.est, hs = virt.h;
+    var vt = panelEl.scrollTop - list.offsetTop, vh = panelEl.clientHeight || 600;
+    var lo = vt - 800, hi = vt + vh + 800, y = 0, start = 0;
+    while (start < n - 1 && y + (hs[start] || est) < lo) { y += hs[start] || est; start++; }
+    var topPad = y, end = start;
+    while (end < n && (y < hi || end - start < 20)) { y += hs[end] || est; end++; }
+    if (!force && start === virt.start && end === virt.end) return;
+    virt.start = start; virt.end = end;
+    var html = '';
+    for (var i = start; i < end; i++) html += rowHtml(virt.msgs[i], virt.labels[i], i);
+    top.style.height = topPad + 'px';
+    rows.innerHTML = html;
+    // measure what was rendered, refine the estimate for the rest
+    var kids = rows.children, sum = 0, cnt = 0;
+    for (var k = 0; k < kids.length; k++) { var hh = kids[k].offsetHeight; if (hh) { hs[start + k] = hh; sum += hh; cnt++; } }
+    if (cnt) { virt.measured += cnt; virt.mSum += sum; virt.est = Math.max(40, Math.round(virt.mSum / virt.measured)); }
+    var rest = 0; for (var j = end; j < n; j++) rest += hs[j] || virt.est;
+    bot.style.height = rest + 'px';
+  }
   function renderHistory() {
     if (!panelEl || !hfLoaded) return;
     var token = ++histToken;
@@ -1381,80 +1752,38 @@
       if (!panelEl || token !== histToken) return; // a newer render superseded this one
       var msgs = r.msgs, labels = r.labels;
       window.__wasFiltered = msgs;
-      var shown = Math.min(msgs.length, histLimit);
       var countEl = panelEl.querySelector('#was-count');
-      if (countEl) countEl.textContent = msgs.length + ' entries match' + (shown < msgs.length ? ' \u2014 showing newest ' + shown : '');
+      if (countEl) countEl.textContent = msgs.length + ' entries match';
       var ex = panelEl.querySelector('#was-export'), dl = panelEl.querySelector('#was-del-filtered');
-      if (ex) ex.textContent = 'Export filtered (' + msgs.length + ')';
+      if (ex) ex.textContent = 'Export filtered (' + msgs.length + ') \u25BE';
       if (dl) dl.textContent = 'Delete filtered (' + msgs.length + ')';
-      var html = msgs.length ? '' : 'No entries match. Only messages seen while the script runs are captured.';
-      msgs.slice(0, shown).forEach(function (m, i) {
-        var L = labels[i];
-        var ignored = isIgnored(m);
-        html += '<div class="was-row' + (ignored ? ' was-ign' : '') + '" style="border-top:1px solid #333;padding:6px 6px">' +
-          '<span style="float:right;margin-left:8px">' + (ignored ? '<span style="color:#ffd180;font-weight:600;margin-right:4px">ignored</span>' : '') +
-          '<span style="cursor:pointer;color:#ffd180" data-ignore="' + i + '">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
-          '<span style="cursor:pointer;color:#8ab4f8" data-rules="' + i + '" title="Capture / ignore rules for this chat">\u2699</span> ' +
-          (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-media="' + i + '">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-dl="' + i + '">download</span> ' : '') +
-          '<span style="cursor:pointer;color:#8ab4f8" data-copy="' + i + '">copy</span> ' +
-          '<span style="cursor:pointer;color:#ff8a80" data-del="' + i + '">delete</span></span>' +
-          '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
-          (L.canOpen ? '<span style="' + LINK + '" data-jump-chat="' + i + '" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
-          (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
-          (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
-          (m.ts ? '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>' : '') +
-          '<div ' + (L.canOpen ? 'data-jump-msg="' + i + '" style="cursor:pointer" title="Jump to this message in WhatsApp"' : '') + '>';
-        (m.versions || []).forEach(function (v) { var vt = String(v.text || ''); if (vt.length > 300) vt = vt.slice(0, 300) + '...'; html += '<div>' + esc(v.kind) + ' ' + esc(fmt(v.at)) + ': ' + esc(vt) + '</div>'; });
-        html += '</div></div>';
-      });
-      var el = panelEl.querySelector('#was-list');
-      if (!el) return;
-      el.innerHTML = html;
-      var more = panelEl.querySelector('#was-more');
-      if (more) {
-        more.textContent = '';
-        if (shown < msgs.length) {
-          var mb = document.createElement('button'); mb.textContent = 'Show ' + Math.min(200, msgs.length - shown) + ' more (' + (msgs.length - shown) + ' not shown)';
-          mb.style.cssText = 'padding:5px 9px;border-radius:7px;border:0;background:#2a3942;color:#e9edef;font:12px system-ui;cursor:pointer';
-          mb.onclick = function () { histLimit += 200; renderHistory(); };
-          more.appendChild(mb);
-        }
-      }
-      var pick = function (n, attr) { return msgs[Number(n.getAttribute(attr))]; };
-      var mediaBlob = function (m) {
-        if (m.blob instanceof Blob) return Promise.resolve(m.blob);
-        if (String(m.text || '').indexOf('data:') === 0) return dataURLToBlob(m.text); // records from v6.2
-        return downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
-      };
-      el.querySelectorAll('[data-ignore]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-ignore'); if (m) toggleIgnore(m).then(renderHistory); };
-      });
-      el.querySelectorAll('[data-rules]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-rules'); if (!m) return; var key = recordKey(m); if (key) showChatOverride(key); else if (recordKind(m)) showKindOverride(recordKind(m)); else toast('This entry has no chat to attach rules to'); };
-      });
-      el.querySelectorAll('[data-jump-chat]').forEach(function (n) {
-        n.onclick = function () { var m = pick(n, 'data-jump-chat'); if (m) jumpToChat(m.chatId); };
-      });
-      el.querySelectorAll('[data-jump-msg]').forEach(function (n) {
-        n.onclick = function () {
-          var sel = window.getSelection && window.getSelection();
-          if (sel && String(sel).length) return; // user is selecting text to copy, not clicking
-          var m = pick(n, 'data-jump-msg'); if (m) jumpToMsg(m);
-        };
-      });
-      el.querySelectorAll('[data-media]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-media'); if (m) mediaBlob(m).then(openBlob).catch(function (e) { waInfo('Media unavailable (deleted or never downloaded): ' + e.message); }); };
-      });
-      el.querySelectorAll('[data-dl]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-dl'); if (m) mediaBlob(m).then(function (b) { saveBlob(b); }).catch(function (e) { waInfo('Media unavailable: ' + e.message); }); };
-      });
-      el.querySelectorAll('[data-copy]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-copy'); if (m) copyRecord(m, function () { return mediaBlob(m); }); };
-      });
-      el.querySelectorAll('[data-del]').forEach(function (btn) {
-        btn.onclick = function () { var m = pick(btn, 'data-del'); if (m) waConfirm('Delete this entry?', function () { idb.del(m.id).then(function () { return idb.delEventsFor([m.id]); }).then(renderHistory); }); };
-      });
+      var keepScroll = virt && virt.msgs.length && panelEl.scrollTop;
+      virt = { msgs: msgs, labels: labels, h: new Array(msgs.length), est: (virt && virt.est) || 90, measured: 0, mSum: 0, start: -1, end: -1 };
+      var list = panelEl.querySelector('#was-list'); if (list) list.textContent = '';
+      if (!keepScroll) panelEl.scrollTop = Math.min(panelEl.scrollTop, list ? list.offsetTop : 0);
+      virtUpdate(true);
     });
+  }
+  // One delegated handler for every row action (rows come and go as you scroll).
+  function onListClick(e) {
+    var act = e.target.closest && e.target.closest('[data-act]'); if (!act || !virt) return;
+    var row = act.closest('[data-i]'); if (!row) return;
+    var i = +row.getAttribute('data-i'), m = virt.msgs[i]; if (!m) return;
+    var what = act.getAttribute('data-act');
+    var mediaBlob = function () {
+      if (m.blob instanceof Blob) return Promise.resolve(m.blob);
+      if (String(m.text || '').indexOf('data:') === 0) return dataURLToBlob(m.text); // records from v6.2
+      return downloadBlob(String(m.id).replace(/^media:/, ''), m.chatId);
+    };
+    if (what === 'ignore') toggleIgnore(m).then(renderHistory);
+    else if (what === 'rules') { var key = recordKey(m); if (key) showChatOverride(key); else if (recordKind(m)) showKindOverride(recordKind(m)); else toast('This entry has no chat to attach rules to'); }
+    else if (what === 'export') { var ck = recordKey(m) || m.chatId; if (!ck) return toast('This entry has no chat'); resolveKey(ck).then(function () { exportMenu(act, 'Export ' + plain(keyLabel(ck)), function () { return chatRecords(ck); }, 'chat-' + plain(keyLabel(ck)), 'Whole chat: ' + plain(keyLabel(ck)) + ' (all captured entries, filters not applied)'); }); }
+    else if (what === 'jump-chat') jumpToChat(m.chatId);
+    else if (what === 'jump-msg') { var sel = window.getSelection && window.getSelection(); if (sel && String(sel).length) return; jumpToMsg(m); }
+    else if (what === 'media') mediaBlob().then(openBlob).catch(function (er) { waInfo('Media unavailable (deleted or never downloaded): ' + er.message); });
+    else if (what === 'dl') mediaBlob().then(function (b) { saveBlob(b); }).catch(function (er) { waInfo('Media unavailable: ' + er.message); });
+    else if (what === 'copy') copyRecord(m, mediaBlob);
+    else if (what === 'del') waConfirm('Delete this entry?', function () { idb.del(m.id).then(function () { return idb.delEventsFor([m.id]); }).then(renderHistory); });
   }
 
   // ---------- Media ----------
@@ -1774,11 +2103,85 @@
 
   // ---------- Settings: retention, size caps, capture + ignore rules (global -> kind -> chat/contact), config import/export ----------
   var CAT_LABELS = { text: 'Text', image: 'Images', video: 'Video', voice: 'Voice', document: 'Docs', sticker: 'Stickers' };
-  var CONFIG_FORMAT = 2; // 1 = pre-6.9 (status/channel as capture categories, separate ignore list)
+  var CONFIG_FORMAT = 3; // 1 = pre-6.9 (status/channel as capture categories, separate ignore list); 2 = rules only; 3 = rules + every other setting
+  // Preferences (settings key 'prefs'): switches and tunables that are not capture rules.
+  var PREF_LIMITS = { logMax: [50, 5000, 400], sweepMinutes: [0, 1440, 60], rescanMax: [0, 50, 10], autorunDelaySec: [0, 600, 30] };
+  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
+  function normalizePrefs(v) {
+    var p = defaultPrefs(); v = v && typeof v === 'object' ? v : {};
+    ['exportEmbed', 'stealthOn', 'badge'].forEach(function (k) { if (typeof v[k] === 'boolean') p[k] = v[k]; });
+    Object.keys(PREF_LIMITS).forEach(function (k) { var L = PREF_LIMITS[k], n = Math.round(+v[k]); if (v[k] != null && v[k] !== '' && isFinite(n)) p[k] = Math.max(L[0], Math.min(L[1], n)); });
+    return p;
+  }
+  var prefs = defaultPrefs();
+  function loadPrefs() { return idb.getSetting('prefs').then(function (r) { prefs = normalizePrefs(r && r.v); return prefs; }); }
+  function savePrefs() { return idb.putSetting('prefs', prefs); }
+  // Runtime effect of the tunables (safe to call any time).
+  var sweepTimer = null;
+  function applyPrefs() {
+    LOG_MAX = prefs.logMax; if (logBuf.length > LOG_MAX) logBuf.splice(0, logBuf.length - LOG_MAX);
+    WA_SCAN_MAX = prefs.rescanMax;
+    clearInterval(sweepTimer); sweepTimer = null;
+    if (prefs.sweepMinutes > 0) sweepTimer = setInterval(function () { if (config) pruneRetention(); }, prefs.sweepMinutes * 60000);
+  }
+  function setPref(k, v) { var o = {}; o[k] = v; prefs = normalizePrefs(Object.assign({}, prefs, o)); applyPrefs(); return savePrefs(); }
+  function setStealth(on) { state.on = !!on; prefs.stealthOn = state.on; savePrefs(); if (state.on) applyPresence(); updateBadge(); log(state.on ? 'stealth ON' : 'stealth OFF (saved)'); }
+  function setBadge(show) { state.badge = !!show; prefs.badge = state.badge; savePrefs(); updateBadge(); if (!state.badge) toast('Badge hidden \u2014 Ctrl+Alt+W brings WAS back'); }
+  // Everything that is a setting, besides the rules config. Kept in one place so Settings, export and import agree.
+  function collectSettings() {
+    return idb.getSetting('snippets').then(function (r) {
+      return {
+        theme: state.theme, debug: state.debug,
+        historyFilters: { show: hf.show.slice(), kind: hf.kind.slice(), cat: hf.cat.slice(), ignored: hf.ignored },
+        exportEmbed: prefs.exportEmbed !== false,
+        stealthOn: state.on, badge: state.badge,
+        advanced: { logMax: prefs.logMax, sweepMinutes: prefs.sweepMinutes, rescanMax: prefs.rescanMax, autorunDelaySec: prefs.autorunDelaySec },
+        snippets: ((r && r.v) || []).map(function (x) { return { name: x.name, code: x.code, autorun: !!x.autorun, updatedAt: x.updatedAt }; })
+      };
+    });
+  }
+  // Apply imported settings. Snippets arrive with autorun OFF, so importing a file never runs code by itself.
+  function applySettings(st) {
+    if (!st || typeof st !== 'object') return Promise.resolve({ snippets: 0 });
+    var jobs = [], out = { snippets: 0, autorunDisabled: 0 };
+    if (st.theme === 'light' || st.theme === 'dark') { applyTheme(st.theme); jobs.push(idb.putSetting('theme', st.theme)); }
+    if (typeof st.debug === 'boolean' && st.debug !== state.debug) setDebug(st.debug);
+    if (st.historyFilters && typeof st.historyFilters === 'object') {
+      var keep = function (arr, allowed) { return Array.isArray(arr) ? arr.filter(function (x) { return allowed.indexOf(x) > -1; }) : null; };
+      var f = st.historyFilters;
+      hf.show = keep(f.show, SHOW_OPTS.map(function (o) { return o[0]; })) || hf.show;
+      hf.kind = keep(f.kind, KINDS) || hf.kind; hf.cat = keep(f.cat, CATS) || hf.cat;
+      if (/^(hide|show|only)$/.test(f.ignored)) hf.ignored = f.ignored;
+      hfLoaded = true; saveFilters();
+    }
+    if (typeof st.exportEmbed === 'boolean') prefs.exportEmbed = st.exportEmbed;
+    if (st.advanced && typeof st.advanced === 'object') { prefs = normalizePrefs(Object.assign({}, prefs, st.advanced)); applyPrefs(); }
+    jobs.push(savePrefs());
+    if (typeof st.stealthOn === 'boolean' && st.stealthOn !== state.on) { setStealth(st.stealthOn); out.stealthChanged = st.stealthOn ? 'on' : 'off'; }
+    if (typeof st.badge === 'boolean' && st.badge !== state.badge) setBadge(st.badge);
+    if (Array.isArray(st.snippets) && st.snippets.length) {
+      jobs.push(idb.getSetting('snippets').then(function (r) {
+        var list = (r && r.v) || [];
+        st.snippets.forEach(function (x) {
+          if (!x || typeof x.name !== 'string' || typeof x.code !== 'string') return;
+          if (x.autorun) out.autorunDisabled++;
+          var ex = list.filter(function (y) { return y.name === x.name; })[0];
+          if (ex) { ex.code = x.code; ex.autorun = false; ex.updatedAt = nowISO(); } else list.push({ name: x.name, code: x.code, autorun: false, updatedAt: nowISO() });
+          out.snippets++;
+        });
+        dbg.snippets = list;
+        return idb.putSetting('snippets', list);
+      }));
+    }
+    return Promise.all(jobs).then(function () { if (panelEl) { showPanel(); showPanel(); } return out; });
+  }
   function exportConfig() {
-    var data = { app: 'wa-stealth-config', version: CONFIG_FORMAT, scriptVersion: VERSION, exportedAt: nowISO(), config: config };
-    saveBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'was-config-' + Date.now() + '.json');
-    toast('Config exported');
+    return collectSettings().then(function (st) {
+      var data = { app: 'wa-stealth-config', version: CONFIG_FORMAT, scriptVersion: VERSION, exportedAt: nowISO(), config: config, settings: st };
+      saveBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'was-config-' + Date.now() + '.json');
+      toast('Settings exported');
+      return data;
+    });
   }
   // Accepts a config export (v1 or v2), a bare config object, or a File of either. Rejects history/cache files.
   function parseConfigInput(d) {
@@ -1788,11 +2191,21 @@
     if (d.app && d.app !== 'wa-stealth-config') throw new Error('not a WAS config file (app: ' + d.app + ')');
     var c = d.config || d;
     if (!c.global && !c.overrides && !c.kinds) throw new Error('not a WAS config file (no global/kinds/overrides)');
-    return normalizeConfig(c);
+    return { config: normalizeConfig(c), settings: d.app === 'wa-stealth-config' && d.settings && typeof d.settings === 'object' ? d.settings : null };
   }
+  // Resolves to the new config; result.imported tells what else came in (settings, snippets, autorun switched off).
   function importConfig(fileOrObj) {
     var read = (fileOrObj && typeof fileOrObj.text === 'function') ? fileOrObj.text() : Promise.resolve(fileOrObj);
-    return read.then(function (d) { config = parseConfigInput(d); return saveConfig(); }).then(function () { configChanged(true); return config; });
+    var parsed;
+    return read.then(function (d) { parsed = parseConfigInput(d); config = parsed.config; return saveConfig(); })
+      .then(function () { configChanged(true); applyPresence(); updateBadge(); return applySettings(parsed.settings); })
+      .then(function (extra) { lastConfigImport = { settings: !!parsed.settings, snippets: extra.snippets, autorunDisabled: extra.autorunDisabled, stealthChanged: extra.stealthChanged }; return config; });
+  }
+  var lastConfigImport = null;
+  function configImportSummary() {
+    var r = lastConfigImport || {};
+    return 'Settings imported' + (r.stealthChanged === 'off' ? '. WARNING: the file turned stealth OFF \u2014 receipts will be sent until you turn it back on' : '') + (r.settings ? ' (rules, presence, theme, debug, stealth, badge, advanced, history filters, export option' + (r.snippets ? ', ' + r.snippets + ' snippet' + (r.snippets === 1 ? '' : 's') : '') + ')' : ' (rules only: older file)') +
+      (r.autorunDisabled ? '. ' + r.autorunDisabled + ' snippet' + (r.autorunDisabled === 1 ? ' was' : 's were') + ' set to autorun in the file; autorun is off here until you turn it on in Debug > JS.' : '.');
   }
   // After any rule change: persist, and refresh what depends on it (history list "ignored", retention).
   function configChanged(quiet) {
@@ -1806,7 +2219,7 @@
   function resetSettings() {
     return tx('settings', 'readwrite', function (s) { return s.clear(); }).then(function () {
       config = normalizeConfig(null);
-      hf = defaultFilters(); hfLoaded = true;
+      hf = defaultFilters(); hfLoaded = true; prefs = defaultPrefs(); applyPrefs(); state.on = true; applyPresence();
       state.theme = 'light'; applyTheme('light');
       state.badge = true; state.debug = false; hideDebug();
       dbg.snippets = [];
@@ -1894,7 +2307,7 @@
         var inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.style.cssText = UI_S + ';width:140px';
         inp.placeholder = 'inherit (' + (inh[field] ? inh[field] : unitZero) + ')';
         inp.value = o[field] != null ? o[field] : '';
-        inp.onchange = function () { if (inp.value === '') delete o[field]; else o[field] = Math.max(0, +inp.value || 0); save(false); };
+        inp.onchange = function () { if (inp.value === '') delete o[field]; else o[field] = Math.max(0, +inp.value || 0); save(false); offerPruneAfterRuleChange(); };
         row.appendChild(sp); row.appendChild(inp); return row;
       };
       body.appendChild(num('Keep history for (days, 0 = forever)', 'retentionDays', 'forever'));
@@ -1941,6 +2354,105 @@
   }
   function showKindOverride(kind) { if (KINDS.indexOf(kind) < 0) return; return layerPopup('wa-stealth-kindovr', { kind: kind }); }
 
+  // ----- General: stealth switch, badge, debug, history filters, export option, snippets -----
+  function renderGeneralSection(sec, btn) {
+    var gs = sec('General');
+    var chk = function (label, val, hint, onChange) {
+      var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:4px 0;color:#d1d7db';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!val; cb.style.marginTop = '2px';
+      cb.onchange = function () { onChange(cb.checked); };
+      var t = document.createElement('span'); t.textContent = label; if (hint) { var h = document.createElement('div'); h.style.cssText = 'color:#8696a0;font-size:11px'; h.textContent = hint; t.appendChild(h); }
+      l.appendChild(cb); l.appendChild(t); return l;
+    };
+    gs.appendChild(chk('Stealth on (block read / seen / played receipts; ghost and typing rules apply)', state.on, 'Remembered across reloads. While off, WAS reminds you at every page load.', function (v) { setStealth(v); toast(v ? 'Stealth on' : 'Stealth OFF \u2014 receipts will be sent'); }));
+    gs.appendChild(chk('Show the \uD83D\uDE0E badge', state.badge, 'Remembered. Double-clicking the badge also hides it. Ctrl+Alt+W always brings it back and opens WAS.', function (v) { setBadge(v); }));
+    gs.appendChild(chk('Debug mode (console, DOM inspector, JS runner, tests)', state.debug, null, function (v) { setDebug(v); }));
+    gs.appendChild(chk('HTML exports: embed stored media by default', prefs.exportEmbed !== false, 'The checkbox in each export menu starts from this.', function (v) { prefs.exportEmbed = v; savePrefs(); toast('Saved'); }));
+    var fl = document.createElement('div'); fl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0;color:#d1d7db;flex-wrap:wrap';
+    var ft = document.createElement('span'); ft.style.cssText = 'flex:1;min-width:200px'; ft.textContent = 'History filters: ' + filterSummary().replace(/\n/g, ' \u00b7 ');
+    fl.appendChild(ft);
+    fl.appendChild(btn('Reset filters', function () { hf = defaultFilters(); hfLoaded = true; saveFilters(); ft.textContent = 'History filters: ' + filterSummary().replace(/\n/g, ' \u00b7 '); if (panelEl) { showPanel(); showPanel(); } toast('Filters reset'); }));
+    gs.appendChild(fl);
+    var sn = document.createElement('div'); sn.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0;color:#d1d7db';
+    var stx = document.createElement('span'); stx.style.cssText = 'flex:1'; stx.textContent = 'Debug JS snippets: loading\u2026';
+    idb.getSetting('snippets').then(function (r) { var l = (r && r.v) || []; var a = l.filter(function (x) { return x.autorun; }); stx.textContent = 'Debug JS snippets: ' + l.length + (l.length ? ' (' + a.length + ' autorun' + (a.length ? ': ' + a.map(function (x) { return x.name; }).join(', ') : '') + ')' : ''); });
+    sn.appendChild(stx);
+    sn.appendChild(btn('Manage in Debug \u2192', function () { var o = document.getElementById('wa-stealth-settings'); if (o && o.__close) o.__close(); if (!state.debug) setDebug(true); setTimeout(function () { dbg.tab = 'js'; renderDebugTab(); }, 50); }));
+    gs.appendChild(sn);
+    return gs;
+  }
+  // ----- Advanced tunables -----
+  function renderAdvancedSection(sec) {
+    var as = sec('Advanced', 'Fine-tuning. Defaults suit almost everyone.');
+    var rows = [
+      ['logMax', 'Log lines kept (Debug console, survives reloads)', 'lines'],
+      ['sweepMinutes', 'Run retention / size rules every (0 = only manually)', 'minutes'],
+      ['rescanMax', 'Retries to find WhatsApp\u2019s receipt modules after load', 'scans'],
+      ['autorunDelaySec', 'Run autorun snippets after (if wa-js never reports ready)', 'seconds']
+    ];
+    rows.forEach(function (r) {
+      var L = PREF_LIMITS[r[0]];
+      var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0';
+      var sp = document.createElement('span'); sp.style.cssText = 'flex:1;color:#d1d7db'; sp.textContent = r[1];
+      var inp = document.createElement('input'); inp.type = 'number'; inp.min = String(L[0]); inp.max = String(L[1]); inp.value = prefs[r[0]]; inp.style.cssText = UI_S + ';width:90px'; inp.title = L[0] + '\u2013' + L[1] + ' ' + r[2] + ', default ' + L[2];
+      var unit = document.createElement('span'); unit.style.cssText = 'color:#8696a0;width:56px'; unit.textContent = r[2];
+      inp.onchange = function () { setPref(r[0], inp.value === '' ? L[2] : inp.value).then(function () { inp.value = prefs[r[0]]; toast('Saved'); }); };
+      row.appendChild(sp); row.appendChild(inp); row.appendChild(unit); as.appendChild(row);
+    });
+    var rd = document.createElement('div'); rd.style.cssText = 'margin-top:4px';
+    var b = document.createElement('button'); b.textContent = 'Restore advanced defaults'; b.style.cssText = UI_B;
+    b.onclick = function () { var d = defaultPrefs(); ['logMax', 'sweepMinutes', 'rescanMax', 'autorunDelaySec'].forEach(function (k) { prefs[k] = d[k]; }); applyPrefs(); savePrefs().then(function () { var o = document.getElementById('was-set-body'); if (o) renderSettings(o); toast('Advanced defaults restored'); }); };
+    rd.appendChild(b); as.appendChild(rd);
+    return as;
+  }
+  // ----- Presence & last seen -----
+  function presenceStatusText() {
+    var on = state.on, p = config.presence || {};
+    var online = state.waMarkers.online ? (on && p.ghost ? 'never shown online from Web' : 'normal') : 'online module not found';
+    var typing = state.waMarkers.typing ? (on && p.hideTyping ? 'hidden' : 'shown') : 'typing module not found';
+    return 'Online: ' + online + ' \u00b7 Typing / recording: ' + typing + ' \u00b7 ' + state.presenceBlocked + ' presence updates blocked';
+  }
+  function setPresence(patch) {
+    config.presence = Object.assign({ ghost: true, hideTyping: true }, config.presence || {}, patch || {});
+    configChanged(true); applyPresence(); updateBadge();
+    return Object.assign({}, config.presence);
+  }
+  // Last seen of a chat as WhatsApp gives it to you (respects their setting and WhatsApp's reciprocity rule).
+  function checkLastSeen(jid) {
+    var C = window.WPP && window.WPP.chat;
+    if (!jid) return Promise.reject(new Error('Open a 1:1 chat first'));
+    if (jidKind(jid) !== 'dm') return Promise.reject(new Error('Last seen exists only for 1:1 chats'));
+    if (!C || !C.getLastSeen) return Promise.reject(new Error('wa-js getLastSeen unavailable'));
+    return Promise.resolve(C.getLastSeen(jid)).then(function (t) {
+      var ch = C.get && C.get(jid), pres = ch && ch.presence, online = !!(pres && (pres.isOnline || (pres.chatstate && pres.chatstate.type === 'available')));
+      return { jid: jid, online: online, lastSeen: typeof t === 'number' && t > 0 ? t * 1000 : 0 };
+    });
+  }
+  function renderPresenceSection(sec, btn) {
+    var ps = sec('Presence & last seen', 'WhatsApp\u2019s servers hide other people\u2019s last seen and online from you while yours is set to Nobody, and no add-on can unlock that. To see theirs again: on your phone open Settings \u2192 Privacy \u2192 Last seen & online, choose My contacts (or Everyone) and set \u201cWho can see when I\u2019m online\u201d to Same as last seen. With ghost mode on, WhatsApp Web then never announces you online, so your last seen stays frozen at the last time you were online elsewhere. Using the phone app still updates it.');
+    var p = config.presence || {};
+    var row = function (label, key, hint) {
+      var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:4px 0;color:#d1d7db';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = p[key] !== false; cb.style.marginTop = '2px';
+      cb.onchange = function () { var o = {}; o[key] = cb.checked; setPresence(o); st.textContent = presenceStatusText(); toast('Saved'); };
+      var t = document.createElement('span'); t.textContent = label; if (hint) { var h = document.createElement('div'); h.style.cssText = 'color:#8696a0;font-size:11px'; h.textContent = hint; t.appendChild(h); }
+      l.appendChild(cb); l.appendChild(t); return l;
+    };
+    ps.appendChild(row('Ghost mode: never show me online from WhatsApp Web', 'ghost', 'Blocks WhatsApp Web\u2019s \u201conline\u201d announcements while stealth is on. You can still read and send.'));
+    ps.appendChild(row('Hide \u201ctyping\u2026\u201d and \u201crecording audio\u2026\u201d', 'hideTyping'));
+    var st = document.createElement('div'); st.style.cssText = 'color:#8696a0;margin:6px 0'; st.textContent = presenceStatusText(); ps.appendChild(st);
+    var r2 = document.createElement('div'); r2.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center';
+    var out = document.createElement('span'); out.style.cssText = 'color:#8696a0'; out.setAttribute('dir', 'auto');
+    r2.appendChild(btn('Check last seen of the open chat', function () {
+      var ac = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat();
+      out.textContent = 'checking\u2026';
+      checkLastSeen(ac && serialize(ac.id)).then(function (r) {
+        out.textContent = r.online ? 'Online now' : r.lastSeen ? 'Last seen ' + fmt(r.lastSeen) : 'Not visible to you (their setting, or yours is Nobody)';
+      }).catch(function (e) { out.textContent = e.message; });
+    }));
+    r2.appendChild(out); ps.appendChild(r2);
+    return ps;
+  }
   function showSettingsPanel() {
     var box = document.createElement('div');
     box.className = 'was-root';
@@ -2001,10 +2513,28 @@
       });
     }
     mark();
-    trow.appendChild(tl); trow.appendChild(light); trow.appendChild(dark); ap.appendChild(trow); body.appendChild(ap);
+    trow.appendChild(tl); trow.appendChild(light); trow.appendChild(dark); ap.appendChild(trow);
+    var prow = document.createElement('div'); prow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:6px';
+    var pl = document.createElement('span'); pl.style.cssText = 'flex:1;color:#d1d7db'; pl.textContent = 'Badge, history panel and Debug window positions';
+    prow.appendChild(pl);
+    prow.appendChild(btn('Reset window positions', function () {
+      Promise.all(['badgePos', 'panelPos', 'debugGeom'].map(function (k) { return tx('settings', 'readwrite', function (st) { return st.delete(k); }); })).then(function () {
+        if (badgeEl) { badgeEl.style.left = '12px'; badgeEl.style.top = '38%'; }
+        if (panelEl) { panelEl.style.left = '64px'; panelEl.style.top = '56px'; }
+        if (dbg.el) { dbg.el.style.left = 'auto'; dbg.el.style.right = '12px'; dbg.el.style.top = '12px'; dbg.el.style.width = '620px'; dbg.el.style.height = '460px'; }
+        toast('Window positions reset');
+      });
+    }));
+    ap.appendChild(prow); body.appendChild(ap);
+    // General
+    body.appendChild(renderGeneralSection(sec, btn));
+    // Presence
+    body.appendChild(renderPresenceSection(sec, btn));
+    // Advanced
+    body.appendChild(renderAdvancedSection(sec));
     // Global
     var g = config.global, gs = sec('Global defaults', 'Apply everywhere unless a chat kind or a single chat says otherwise.');
-    gs.appendChild(numField('Keep history for (days, 0 = forever)', g.retentionDays, function (v) { g.retentionDays = v; persist(); pruneRetention(); }));
+    gs.appendChild(numField('Keep history for (days, 0 = forever)', g.retentionDays, function (v) { g.retentionDays = v; persist(); offerPruneAfterRuleChange(); }));
     gs.appendChild(numField('Max attachment to store (MB, 0 = unlimited)', g.maxMediaMB, function (v) { g.maxMediaMB = v; persist(); }));
     var cl = document.createElement('div'); cl.style.cssText = 'color:#8696a0;margin-top:6px'; cl.textContent = 'Record these (unchecked = don\u2019t keep in history):'; gs.appendChild(cl);
     gs.appendChild(capGrid(function (k) { return g.capture[k]; }, function (k, v) { g.capture[k] = v; persist(); }));
@@ -2018,11 +2548,13 @@
     });
     body.appendChild(ks);
     // Config IO
+    var ioSec = sec('Settings file', 'Export / import every setting on this page: rules, presence, theme, stealth switch, badge, debug mode, history filters, export option, advanced values and Debug JS snippets (imported with autorun off). Window positions are not included. Captured history is separate (Backup & reset).');
+    body.appendChild(ioSec);
     var io = document.createElement('div'); io.style.cssText = 'display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap';
-    io.appendChild(btn('Export config', exportConfig));
+    io.appendChild(btn('Export settings', function () { exportConfig(); }));
     var fin = document.createElement('input'); fin.type = 'file'; fin.accept = '.json,application/json'; fin.style.display = 'none';
-    fin.onchange = function () { var f = fin.files[0]; fin.value = ''; if (f) importConfig(f).then(function () { toast('Config imported'); renderSettings(body); }).catch(function (e) { waInfo('Config import failed: ' + e.message); }); };
-    io.appendChild(btn('Import config', function () { fin.click(); })); io.appendChild(fin);
+    fin.onchange = function () { var f = fin.files[0]; fin.value = ''; if (f) importConfig(f).then(function () { renderSettings(body); waInfo(configImportSummary()); }).catch(function (e) { waInfo('Settings import failed: ' + e.message); }); };
+    io.appendChild(btn('Import settings', function () { fin.click(); })); io.appendChild(fin);
     body.appendChild(io);
     // Overrides
     var os = sec('Single chats & status contacts', 'Rules for one DM, group, channel, or one contact\u2019s statuses. Ignoring an entry in the history list also lands here.');
@@ -2064,10 +2596,13 @@
     var cacheRow = document.createElement('div'); cacheRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px';
     cacheRow.appendChild(btn('Export cache', function () { exportCache().then(function (d) { toast('Exported ' + d.messages.length + ' cache entries'); }); }));
     var cfin = document.createElement('input'); cfin.type = 'file'; cfin.accept = '.json,application/json'; cfin.style.display = 'none';
-    cfin.onchange = function () { var f = cfin.files[0]; cfin.value = ''; if (f) importHistory(f).then(function (r) { waInfo('Cache import done: ' + r.summary + '.'); if (panelEl) renderHistory(); }).catch(function (e) { waInfo('Cache import failed: ' + e.message); }); };
+    cfin.onchange = function () { var f = cfin.files[0]; cfin.value = ''; if (f) importHistory(f).then(function (r) { if (panelEl) renderHistory(); return offerPruneAfterImport('Cache import done: ' + r.summary + '.'); }).catch(function (e) { waInfo('Cache import failed: ' + e.message); }); };
     cacheRow.appendChild(btn('Import cache', function () { cfin.click(); })); cacheRow.appendChild(cfin);
     bz.appendChild(cacheRow);
-    var resetNote = document.createElement('div'); resetNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; resetNote.textContent = 'Reset = clear WAS settings (globals, kind defaults, chat rules incl. ignored, theme, positions, filters, snippets, logs). History/cache is kept. Full reset wipes everything.'; bz.appendChild(resetNote);
+    var pruneNote = document.createElement('div'); pruneNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; pruneNote.textContent = 'Retention and size rules run hourly. Apply them now to see and remove what is out of bounds.'; bz.appendChild(pruneNote);
+    var pruneRow = document.createElement('div'); pruneRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px';
+    pruneRow.appendChild(btn('Apply retention & size rules now\u2026', function () { pruneNowInteractive(); })); bz.appendChild(pruneRow);
+    var resetNote = document.createElement('div'); resetNote.style.cssText = 'color:#8696a0;margin-bottom:6px'; resetNote.textContent = 'Reset = clear every WAS setting (rules incl. ignored, presence, theme, debug, filters, export option, snippets, window positions, logs). History/cache is kept. Full reset wipes everything.'; bz.appendChild(resetNote);
     var dzr = document.createElement('div'); dzr.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
     dzr.appendChild(btn('Reset settings', function () { waConfirm('Reset all WAS settings to defaults?\n\nThis clears global and kind defaults, chat / status rules (including ignored), theme, positions, filters, snippets and logs. Your captured history and media are KEPT.', function () { resetSettings().then(function () { renderSettings(body); }); }); }, ';background:#5a1f26;color:#ffb3ba'));
     dzr.appendChild(btn('Full reset (wipe everything)', function () { waConfirm('FULL RESET \u2014 delete EVERYTHING WAS has stored?\n\nThis permanently deletes all captured history, voice, media and attachments AND all settings, then reloads the page. This cannot be undone.', function () { fullReset(); }); }, ';background:#5a1f26;color:#ffb3ba'));
@@ -2257,6 +2792,7 @@
   // DOM fallback: records visible messages (insert-only) and catches "deleted" placeholders even if the WPP event is missed.
   var domSeen = {};
   function domScan() {
+    if (state.testing) return; // test sandbox open: live DOM is rescanned when it closes
     document.querySelectorAll('[data-id]').forEach(function (el) {
       var domId = el.getAttribute('data-id'); if (!domId || /\s/.test(domId)) return;
       if (el.parentElement && el.parentElement.closest('[data-id]')) return; // only the outermost message node
@@ -2313,6 +2849,426 @@
     return out;
   }
   function redact(s) { return String(s).replace(/\d{6,}/g, function (m) { return m.slice(0, 3) + '\u2026' + m.slice(-2); }); }
+  // ---------- Self-test (Debug > Tests, waStealth.selfTest(), included in diagnostics) ----------
+  // Non-destructive: never writes history; uses one scratch settings key; swaps in a config fixture only for
+  // synchronous checks (so a live message can never be judged against test rules).
+  var lastSelfTest = null;
+  function unzipEntries(buf) { // minimal reader for our own stored (method 0) zips; verifies CRCs
+    var dv = new DataView(buf), u8 = new Uint8Array(buf), dec = new TextDecoder(), out = {}, eocd = -1;
+    for (var i = u8.length - 22; i >= 0; i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error('no end-of-central-directory record');
+    var n = dv.getUint16(eocd + 10, true), p = dv.getUint32(eocd + 16, true);
+    for (var k = 0; k < n; k++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('bad central directory entry ' + k);
+      var method = dv.getUint16(p + 10, true), crc = dv.getUint32(p + 16, true), size = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+      var name = dec.decode(u8.subarray(p + 46, p + 46 + nl));
+      if (dv.getUint32(off, true) !== 0x04034b50) throw new Error('bad local header for ' + name);
+      var start = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true), data = u8.subarray(start, start + size);
+      if (method !== 0) throw new Error(name + ': unexpected compression');
+      if (crc32(data) !== crc) throw new Error(name + ': CRC mismatch');
+      out[name] = dec.decode(data);
+      p += 46 + nl + el + cl;
+    }
+    return out;
+  }
+  function selfTestFixtureRecords() {
+    var t = Date.now(), iso = new Date(t).toISOString();
+    var v = function (txt) { return [{ text: txt, at: iso, kind: 'original' }]; };
+    return [
+      { id: 'false_10000000001@c.us_STA', chatId: '10000000001@c.us', type: 'chat', text: 'dm edited <b>&"x"</b> =1+1', ts: t, seenAt: iso, editedAt: iso, versions: v('dm original').concat([{ text: 'dm edited <b>&"x"</b> =1+1', at: iso, kind: 'edit' }]) },
+      { id: 'false_10000000002@c.us_STB', chatId: '10000000002@c.us', type: 'chat', text: 'dm deleted \u05e9\u05dc\u05d5\u05dd', ts: t, seenAt: iso, deletedAt: iso, versions: v('dm deleted \u05e9\u05dc\u05d5\u05dd') },
+      { id: 'false_100000000099@g.us_STC_10000000003@c.us', chatId: '100000000099@g.us', author: '10000000003@c.us', type: 'chat', text: 'group plain', ts: t, seenAt: iso, versions: v('group plain') },
+      { id: 'false_status@broadcast_STD_10000000001@c.us', chatId: 'status@broadcast', author: '10000000001@c.us', type: 'chat', text: 'status deleted', ts: t, seenAt: iso, deletedAt: iso, versions: v('status deleted') },
+      { id: 'media:false_10000000004@c.us_STE', chatId: '10000000004@c.us', type: 'image/png', waType: 'image', blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }), ts: t, seenAt: iso, versions: [{ text: 'media captured', at: iso, kind: 'media' }] },
+      { id: 'false_100000000077@newsletter_STF', chatId: '100000000077@newsletter', type: 'chat', text: 'channel \u0001 ctrl', ts: t, seenAt: iso, versions: v('channel \u0001 ctrl') }
+    ];
+  }
+  function selfTest() {
+    var results = [], started = Date.now();
+    var add = function (name, status, info) { results.push({ name: name, status: status, info: info == null ? '' : (typeof info === 'string' ? info : safeStringify(info, 3, 0)).slice(0, 600) }); };
+    var steps = [];
+    var step = function (name, fn) { steps.push(function () { return Promise.resolve().then(fn).then(function (r) { if (r && r.status) add(name, r.status, r.info); else add(name, 'pass', r); }, function (e) { add(name, 'fail', (e && e.message) || String(e)); }); }); };
+    var W = window.WPP;
+    step('wa-js loaded and ready', function () {
+      if (!W) throw new Error('window.WPP missing');
+      return { status: (W.isFullReady || W.isReady) ? 'pass' : 'warn', info: { version: W.version, isReady: !!W.isReady, isFullReady: !!W.isFullReady, loaderType: W.loader && W.loader.loaderType } };
+    });
+    step('internal receipt modules hooked', function () {
+      var missing = RECEIPT_TARGETS.filter(function (t) { return !state.waMarkers[t.id]; }).map(function (t) { return t.id; });
+      if (!waHookCount()) return { status: (W && W.isFullReady) ? 'fail' : 'warn', info: 'no internal hooks yet' + (W && W.isFullReady ? '' : ' (WhatsApp not fully loaded)') };
+      return { status: missing.length ? 'warn' : 'pass', info: { hooks: waHookCount(), missing: missing, markers: state.waMarkers, blockedSoFar: state.blocked } };
+    });
+    step('presence hooks (ghost / hide typing)', function () {
+      var missing = WA_TARGETS.filter(function (t) { return t.presence && !state.waMarkers[t.id]; }).map(function (t) { return t.id; });
+      if (!presHookCount()) return { status: (W && W.isFullReady) ? 'warn' : 'info', info: 'no presence hooks' + (missing.length ? ' (missing: ' + missing.join(', ') + ')' : '') };
+      return { status: missing.length ? 'warn' : 'pass', info: { hooks: presHookCount(), missing: missing, ghost: config.presence.ghost, hideTyping: config.presence.hideTyping, blocked: state.presenceBlocked } };
+    });
+    step('stealth switch and visibility spoof agree', function () {
+      if (document.hidden !== state.on || (document.visibilityState === 'hidden') !== state.on) throw new Error('hidden=' + document.hidden + ' visibilityState=' + document.visibilityState + ' on=' + state.on);
+      return { on: state.on };
+    });
+    step('WhatsApp module loader intact (__d / require)', function () {
+      var meta = W && W.loader && W.loader.loaderType === 'meta';
+      if (typeof window.__d === 'function' && typeof window.require === 'function') return { __d: 'function', guard: instance.loader };
+      return { status: meta ? 'fail' : 'warn', info: { __d: typeof window.__d, require: typeof window.require, loaderType: W && W.loader && W.loader.loaderType, guard: instance.loader } };
+    });
+    step('single WAS instance', function () { if (instance.duplicates) throw new Error((instance.duplicates + 1) + ' copies running: ' + instance.duplicateVersions.join(', ')); return 'ok'; });
+    step('wa-js APIs used by WAS', function () {
+      var need = { 'chat.openChatAt': W && W.chat && W.chat.openChatAt, 'chat.openChatBottom': W && W.chat && W.chat.openChatBottom, 'chat.downloadMedia': W && W.chat && W.chat.downloadMedia,
+        'chat.getActiveChat': W && W.chat && W.chat.getActiveChat, 'contact.get': W && W.contact && W.contact.get, 'contact.getProfilePictureUrl': W && W.contact && W.contact.getProfilePictureUrl,
+        'whatsapp.MsgStore': W && W.whatsapp && W.whatsapp.MsgStore, 'whatsapp.StatusV3Store': W && W.whatsapp && W.whatsapp.StatusV3Store, 'on (events)': W && W.on };
+      var missing = Object.keys(need).filter(function (k) { return !need[k]; });
+      return { status: missing.length ? 'warn' : 'pass', info: missing.length ? { missing: missing } : 'all present' };
+    });
+    step('history events bound', function () { return { status: eventsBound ? 'pass' : 'warn', info: { bound: eventsBound, seen: state.counts } }; });
+    step('IndexedDB read/write (scratch key)', function () {
+      var token = 'st-' + Date.now();
+      return idb.putSetting('__selftest', token).then(function () { return idb.getSetting('__selftest'); }).then(function (r) {
+        if (!r || r.v !== token) throw new Error('read back mismatch');
+        return tx('settings', 'readwrite', function (s) { return s.delete('__selftest'); });
+      }).then(function () { return Promise.all([idb.all(), idb.events()]); }).then(function (rr) { return { records: (rr[0] || []).length, events: (rr[1] || []).length }; });
+    });
+    step('rules engine (global \u2192 kind \u2192 chat / status contact)', function () {
+      var saved = config, problems = [];
+      try {
+        config = normalizeConfig({ global: { retentionDays: 30, capture: { sticker: false } }, kinds: { status: { retentionDays: 2, capture: { video: false } }, group: { ignored: true } },
+          overrides: { 'status:10000000001@c.us': { retentionDays: 7, ignored: true }, '100000000099@g.us': { ignored: false }, '10000000003@c.us': { disabled: true } } });
+        var exp = function (name, got, want) { if (got !== want) problems.push(name + ': got ' + got + ', want ' + want); };
+        exp('status contact retention', recCfg({ chatId: STATUS_JID, author: '10000000001@c.us' }).retentionDays, 7);
+        exp('status contact ignored', recCfg({ chatId: STATUS_JID, author: '10000000001@c.us' }).ignored, true);
+        exp('other status uses kind', recCfg({ chatId: STATUS_JID, author: '10000000002@c.us' }).retentionDays, 2);
+        exp('group explicit unignore', recCfg({ chatId: '100000000099@g.us', author: '10000000002@c.us' }).ignored, false);
+        exp('other group kind-ignored', recCfg({ chatId: '100000000088@g.us', author: '10000000002@c.us' }).ignored, true);
+        exp('group sender override stricter', recCfg({ chatId: '100000000088@g.us', author: '10000000003@c.us' }).disabled, true);
+        exp('dm inherits global', recCfg({ chatId: '10000000002@c.us' }).retentionDays, 30);
+        exp('status video capture off', captureAllowed({ chatId: STATUS_JID, author: '10000000002@c.us', type: 'video' }), false);
+        exp('global sticker off', captureAllowed({ chatId: '10000000002@c.us', type: 'sticker' }), false);
+      } finally { config = saved; }
+      if (problems.length) throw new Error(problems.join('; '));
+      return '9 checks';
+    });
+    step('legacy (6.8.x) config migration', function () {
+      var c = normalizeConfig({ global: { capture: { status: false, channel: false, image: false } }, overrides: { 'status@broadcast': { retentionDays: 3 }, 'x@c.us': { capture: { status: false } } } });
+      var ok = c.kinds.status.retentionDays === 3 && c.kinds.channel.disabled === true && c.global.capture.image === false && !c.overrides['status@broadcast'] && !('status' in c.global.capture) && !(c.overrides['x@c.us'].capture);
+      if (!ok) throw new Error(safeStringify(c, 3, 0));
+      return 'ok';
+    });
+    step('history filter engine', function () {
+      var base = { show: ['deleted', 'edited', 'media', 'other'], kind: KINDS.slice(), cat: CATS.slice(), ignored: 'show', q: '', from: '', to: '' };
+      var cases = [
+        [{}, 6], [{ show: ['deleted', 'edited', 'media'] }, 4], [{ show: ['deleted'] }, 2], [{ kind: ['status'] }, 1], [{ kind: ['dm'] }, 3],
+        [{ kind: ['dm'], cat: ['image'] }, 1], [{ kind: [] }, 0], [{ q: 'channel' }, 1], [{ show: ['other'], kind: ['group', 'channel'] }, 2]
+      ];
+      return cases.reduce(function (p, cs) {
+        return p.then(function (bad) {
+          return filterRecords({ records: selfTestFixtureRecords(), filters: Object.assign({}, base, cs[0]) }).then(function (r) { if (r.msgs.length !== cs[1]) bad.push(JSON.stringify(cs[0]) + ' -> ' + r.msgs.length + ' (want ' + cs[1] + ')'); return bad; });
+        });
+      }, Promise.resolve([])).then(function (bad) { if (bad.length) throw new Error(bad.join('; ')); return cases.length + ' cases'; });
+    });
+    step('exports: Excel (.xlsx) structure', function () {
+      return entryViews(selfTestFixtureRecords()).then(function (groups) {
+        return buildXlsx(groups).arrayBuffer().then(function (buf) {
+          var files = unzipEntries(buf), need = ['[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml', 'docProps/core.xml'];
+          var missing = need.filter(function (n) { return !(n in files); });
+          if (missing.length) throw new Error('missing parts: ' + missing.join(', '));
+          Object.keys(files).forEach(function (n) { var d = new DOMParser().parseFromString(files[n], 'application/xml'); if (d.getElementsByTagName('parsererror').length) throw new Error(n + ' is not well-formed XML'); });
+          var rows = (files['xl/worksheets/sheet1.xml'].match(/<row /g) || []).length;
+          if (rows !== 7) throw new Error('Messages sheet has ' + rows + ' rows, want 7');
+          if (/<f>/.test(files['xl/worksheets/sheet1.xml'])) throw new Error('formula found - text must be inline strings');
+          if (/\u0001/.test(files['xl/worksheets/sheet1.xml'])) throw new Error('control character not stripped');
+          return { bytes: buf.byteLength, parts: Object.keys(files).length, rows: rows };
+        });
+      });
+    });
+    step('exports: HTML transcript', function () {
+      return entryViews(selfTestFixtureRecords()).then(function (groups) { return buildHtml(groups, { title: 'self-test', count: 6 }, { embed: true }); }).then(function (html) {
+        var d = new DOMParser().parseFromString(html, 'text/html');
+        if (d.querySelectorAll('script').length) throw new Error('script element present');
+        if (!d.querySelector('meta[http-equiv="Content-Security-Policy"]')) throw new Error('CSP meta missing');
+        var arts = d.querySelectorAll('article').length; if (arts !== 6) throw new Error(arts + ' entries, want 6');
+        if (d.querySelector('article b b')) throw new Error('message HTML was not escaped');
+        if (!d.querySelector('img[src^="data:image/png"]')) throw new Error('embedded image missing');
+        return { bytes: html.length, entries: arts, chats: d.querySelectorAll('section').length };
+      });
+    });
+    step('exports: Markdown transcript', function () {
+      return entryViews(selfTestFixtureRecords()).then(function (groups) {
+        var md = buildMarkdown(groups, { title: 'self-test', count: 6 });
+        var heads = (md.match(/^## /gm) || []).length; if (heads !== groups.length) throw new Error(heads + ' chat headings, want ' + groups.length);
+        if (md.indexOf('\\<b\\>') < 0) throw new Error('markdown special characters not escaped');
+        return { chars: md.length, chats: heads };
+      });
+    });
+    step('data: URL decoder (no fetch)', function () {
+      return dataURLToBlob('data:text/plain;base64,V0FTIG9r').then(function (b) { return b.text(); }).then(function (t) { if (t !== 'WAS ok') throw new Error('decoded ' + JSON.stringify(t)); return 'ok'; });
+    });
+    step('retention preview (read-only, your real data)', function () { return planPrune().then(function (p) { return { status: 'pass', info: { wouldDelete: p.records.length, wouldDropMedia: p.blobs.length, frees: fmtBytes(p.freedBytes) } }; }); });
+    step('history list virtualization', function () {
+      if (!panelEl || !virt) return { status: 'info', info: 'history panel not open' };
+      var inDom = panelEl.querySelectorAll('#was-list .was-row').length;
+      return { status: inDom <= Math.max(60, virt.end - virt.start + 1) ? 'pass' : 'fail', info: { matching: virt.msgs.length, inDom: inDom } };
+    });
+    step('WhatsApp DOM (open chat)', function () {
+      var nodes = [].filter.call(document.querySelectorAll('[data-id]'), function (el) { return !isOurs(el) && !(el.parentElement && el.parentElement.closest('[data-id]')); });
+      if (!nodes.length) return { status: 'info', info: 'no chat open' };
+      var sample = nodes.slice(0, 40), resolved = sample.filter(function (el) { return !!fullId(el.getAttribute('data-id')); }).length;
+      return { status: resolved ? 'pass' : 'warn', info: { messageNodes: nodes.length, idsResolved: resolved + '/' + sample.length } };
+    });
+    step('storage', function () {
+      if (!navigator.storage || !navigator.storage.estimate) return { status: 'info', info: 'estimate unavailable' };
+      return navigator.storage.estimate().then(function (e) { var pct = e.quota ? Math.round(e.usage / e.quota * 100) : 0; return { status: pct > 80 ? 'warn' : 'pass', info: { used: fmtBytes(e.usage), quota: fmtBytes(e.quota), pct: pct + '%' } }; });
+    });
+    return steps.reduce(function (p, s) { return p.then(s); }, Promise.resolve()).then(function () {
+      var c = { pass: 0, warn: 0, fail: 0, info: 0 }; results.forEach(function (r) { c[r.status] = (c[r.status] || 0) + 1; });
+      lastSelfTest = { version: VERSION, at: nowISO(), ms: Date.now() - started, summary: c, results: results };
+      log('self-test:', c.pass + ' pass, ' + c.warn + ' warn, ' + c.fail + ' fail, ' + c.info + ' info');
+      return lastSelfTest;
+    });
+  }
+  function selfTestText(r) {
+    var icon = { pass: '\u2714', warn: '!', fail: '\u2716', info: '\u00b7' };
+    return 'WAS self-test v' + r.version + ' \u00b7 ' + r.at + ' \u00b7 ' + r.ms + ' ms\n' + r.summary.pass + ' pass, ' + r.summary.warn + ' warn, ' + r.summary.fail + ' fail, ' + r.summary.info + ' info\n\n' +
+      r.results.map(function (x) { return icon[x.status] + ' ' + x.status.toUpperCase().padEnd(4) + ' ' + x.name + (x.info ? '\n        ' + x.info : ''); }).join('\n');
+  }
+  function renderTestsTab(body) {
+    body.innerHTML =
+      '<div style="font-weight:700;margin:2px 0 6px">Quick self-test <span style="color:#8696a0;font-weight:400">\u00b7 built in, read-only, ~1 s</span></div>' +
+      '<div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap"><button data-t="run" style="' + ACC + '">Run self-test</button><button data-t="copy" style="' + BTN + '">Copy report</button></div>' +
+      '<div data-t="out" style="' + MONO + ';margin-bottom:12px"></div>' +
+      '<div style="font-weight:700;margin:8px 0 6px;border-top:1px solid #2a3942;padding-top:8px">Full test suites <span data-t="bver" style="color:#8696a0;font-weight:400"></span></div>' +
+      '<div data-t="bnote" style="color:#8696a0;margin-bottom:6px"></div>' +
+      '<div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap"><button data-t="brun" style="' + ACC + '">Run all suites</button><button data-t="bcopy" style="' + BTN + '">Copy suite report</button>' +
+      '<button data-t="bfile" style="' + BTN + '">Load bundle from file\u2026</button><input type="file" data-t="bfin" accept=".js,text/javascript" style="display:none"></div>' +
+      '<div data-t="blist" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px"></div>' +
+      '<div data-t="bout" style="' + MONO + '"></div>';
+    var $ = function (k) { return body.querySelector('[data-t="' + k + '"]'); };
+    var out = $('out'), bout = $('bout');
+    var showQuick = function (r) {
+      out.textContent = '';
+      if (!r) { out.textContent = 'Not run yet.'; out.style.color = '#8696a0'; return; }
+      out.style.color = '';
+      var head = document.createElement('div'); head.style.cssText = 'margin-bottom:6px;font-weight:700'; head.textContent = r.summary.pass + ' pass \u00b7 ' + r.summary.warn + ' warn \u00b7 ' + r.summary.fail + ' fail \u00b7 ' + r.summary.info + ' info (' + r.ms + ' ms)'; out.appendChild(head);
+      r.results.forEach(function (x) {
+        var d = document.createElement('div'); d.style.cssText = 'padding:2px 0;border-bottom:1px solid #1b252b;color:' + ({ pass: '#7bd88f', warn: '#ffd180', fail: '#ff8a80', info: '#8696a0' }[x.status]);
+        d.textContent = x.status.toUpperCase() + '  ' + x.name + (x.info ? '  \u2014  ' + x.info : ''); out.appendChild(d);
+      });
+    };
+    var showBundle = function (r, running) {
+      bout.textContent = '';
+      if (!r) { bout.textContent = 'Not run yet.'; bout.style.color = '#8696a0'; return; }
+      bout.style.color = '';
+      var head = document.createElement('div'); head.style.cssText = 'margin-bottom:6px;font-weight:700';
+      head.textContent = running ? 'Running\u2026 ' + r.suites.length + ' suite(s) started' : r.pass + ' passed \u00b7 ' + r.fail + ' failed (' + r.ms + ' ms' + (r.replayedLiveEvents ? ', ' + r.replayedLiveEvents + ' live events recorded after' : '') + ')';
+      bout.appendChild(head);
+      r.suites.forEach(function (sx) {
+        var d = document.createElement('div'); d.style.cssText = 'padding:2px 0;border-bottom:1px solid #1b252b;color:' + (sx.fail ? '#ff8a80' : (sx.ms || !running ? '#7bd88f' : '#8696a0'));
+        d.textContent = (sx.fail ? 'FAIL ' : 'PASS ') + sx.name + ' \u2014 ' + sx.pass + '/' + (sx.pass + sx.fail) + (sx.ms ? ' (' + sx.ms + ' ms)' : '');
+        bout.appendChild(d);
+        sx.checks.filter(function (c) { return !c.ok; }).forEach(function (c) { var e = document.createElement('div'); e.style.cssText = 'color:#ff8a80;padding-left:14px'; e.textContent = c.name + (c.info ? ' :: ' + c.info : ''); bout.appendChild(e); });
+      });
+      if (!running && r.pageErrors.length) { var pe = document.createElement('div'); pe.style.cssText = 'color:#ffd180;margin-top:4px'; pe.textContent = 'Page errors during run: ' + r.pageErrors.slice(0, 5).join(' | '); bout.appendChild(pe); }
+    };
+    var refreshBundle = function () {
+      var b = testBundle || (state.debug ? loadTestBundle() : null);
+      $('bver').textContent = b ? '\u00b7 bundle v' + b.version + ' \u00b7 ' + (b.suiteNames || []).length + ' suites' : '\u00b7 bundle not loaded';
+      $('bnote').textContent = b ? 'Sandboxed suites use a temporary database and swapped settings; your history is never touched. Live capture is queued during the run and recorded afterwards. Panels open and close while it runs (about 10 s).'
+        : 'The suites ship as the wa-stealth-tests.js @require. If Tampermonkey could not load it, check the script\u2019s @require lines, or load the file here.';
+      $('brun').disabled = !b; var list = $('blist'); list.textContent = '';
+      if (b) (b.suiteNames || []).forEach(function (sn) {
+        var x = document.createElement('button'); x.textContent = sn[1]; x.title = 'Run only: ' + sn[1]; x.style.cssText = BTN;
+        x.onclick = function () { runOne([sn[0]]); }; list.appendChild(x);
+      });
+    };
+    var runOne = function (only) {
+      bout.textContent = 'starting\u2026';
+      runBundle(only, function (r) { showBundle(r, true); }).then(function (r) { showBundle(r, false); }).catch(function (e) { bout.textContent = 'Run failed: ' + (e && e.message || e); });
+    };
+    showQuick(lastSelfTest); showBundle(lastBundleRun, false); refreshBundle();
+    $('run').onclick = function () { out.textContent = 'running\u2026'; selfTest().then(showQuick).catch(function (e) { out.textContent = 'self-test crashed: ' + (e && e.message || e); }); };
+    $('copy').onclick = function () { (lastSelfTest ? Promise.resolve(lastSelfTest) : selfTest()).then(function (r) { showQuick(r); return copyText(selfTestText(r)); }).then(function () { toast('Self-test report copied'); }); };
+    $('brun').onclick = function () { runOne(null); };
+    $('bcopy').onclick = function () { if (!lastBundleRun) return toast('Run the suites first'); copyText(bundleReportText(lastBundleRun)).then(function () { toast('Suite report copied'); }); };
+    $('bfile').onclick = function () { $('bfin').click(); };
+    $('bfin').onchange = function () {
+      var f = this.files[0]; this.value = ''; if (!f) return;
+      f.text().then(function (src) { return runCode(src); }).then(function () { testBundle = null; if (loadTestBundle()) toast('Test bundle loaded from file'); else toast('That file did not register a WAS test bundle'); refreshBundle(); })
+        .catch(function (e) { waInfo('Could not load the bundle file: ' + (e && e.message || e) + (/unsafe-eval|Content Security Policy/i.test(String(e && e.message)) ? '\n\nWhatsApp blocks running code from a file here; use the @require instead.' : '')); });
+    };
+  }
+
+
+  // ---------- Test sandbox + bundle runner (full suites live in the wa-stealth-tests.js @require, activated by Debug) ----------
+  // While a sandboxed suite runs: history/settings go to a throw-away IndexedDB, rules and filters are swapped, live
+  // WhatsApp events are queued and recorded into the real history afterwards, and DOM capture pauses.
+  var SANDBOX_DB = 'wa-stealth-test-sandbox', sandboxSaved = null, pendingLive = [];
+  function dispatchLive(ev) {
+    try {
+      if (ev[0] === 'new') recordMessage(ev[1]);
+      else if (ev[0] === 'edit') recordEdit(ev[1]);
+      else if (ev[0] === 'revoke') recordRevoke(ev[1]);
+    } catch (e) { logE('replay failed', ev[0], e); }
+  }
+  function liveEvent(kind, payload) {
+    state.counts[kind === 'new' ? 'new' : kind]++;
+    if (state.testing) { pendingLive.push([kind, payload]); return; }
+    dispatchLive([kind, payload]);
+  }
+  function deleteDb(name) { return new Promise(function (res) { var r = indexedDB.deleteDatabase(name); r.onsuccess = r.onerror = r.onblocked = function () { res(); }; }); }
+  function closeWasUi(keepDebug) {
+    var m = document.getElementById('wa-stealth-menu'); if (m && m.__close) m.__close();
+    MODAL_IDS.forEach(function (id) {
+      if (keepDebug && id === 'wa-stealth-debug') return;
+      var el = document.getElementById(id); if (!el) return;
+      if (id === 'wa-stealth-panel') { showPanel(); return; }
+      if (id === 'wa-stealth-debug') { setDebug(false); return; }
+      if (el.__close) el.__close(); else el.remove();
+    });
+  }
+  // Entering while already inside starts a fresh sandbox (empty database, default rules), so suites never see each other's data.
+  function sandboxEnter() {
+    if (sandboxSaved) {
+      closeWasUi(true);
+      var cur = dbPromise;
+      return (cur || Promise.resolve()).then(function (d) { try { if (d && d.close) d.close(); } catch (e) {} }, noop).then(function () {
+        dbPromise = null; return deleteDb(SANDBOX_DB);
+      }).then(function () { config = normalizeConfig({ presence: sandboxSaved.config.presence }); hf = defaultFilters(); hfLoaded = true; prefs = normalizePrefs(sandboxSaved.prefs); dbg.snippets = []; if (state.theme !== sandboxSaved.theme) applyTheme(sandboxSaved.theme); });
+    }
+    closeWasUi(true);
+    flushLogs();
+    sandboxSaved = { dbName: DB_NAME, dbPromise: dbPromise, config: config, hf: hf, hfLoaded: hfLoaded, prefs: prefs, theme: state.theme, snippets: dbg.snippets, on: state.on, badge: state.badge };
+    state.testing = true;
+    return deleteDb(SANDBOX_DB).then(function () {
+      DB_NAME = SANDBOX_DB; dbPromise = null;
+      // keep the user's presence choice in the sandbox: presence hooks read config, and a test must never switch ghost off
+      config = normalizeConfig({ presence: sandboxSaved.config.presence }); hf = defaultFilters(); hfLoaded = true; prefs = normalizePrefs(sandboxSaved.prefs); dbg.snippets = [];
+      log('test sandbox opened (live capture queued)');
+    });
+  }
+  function sandboxExit() {
+    if (!sandboxSaved) return Promise.resolve(0);
+    closeWasUi(true);
+    var sb = dbPromise;
+    return (sb || Promise.resolve()).then(function (d) { try { if (d && d.close) d.close(); } catch (e) {} }, noop).then(function () {
+      DB_NAME = sandboxSaved.dbName; dbPromise = sandboxSaved.dbPromise;
+      config = sandboxSaved.config; hf = sandboxSaved.hf; hfLoaded = sandboxSaved.hfLoaded; prefs = sandboxSaved.prefs; dbg.snippets = sandboxSaved.snippets;
+      applyPrefs(); state.on = sandboxSaved.on; state.badge = sandboxSaved.badge; updateBadge();
+      if (state.theme !== sandboxSaved.theme) applyTheme(sandboxSaved.theme);
+      sandboxSaved = null; state.testing = false;
+      return deleteDb(SANDBOX_DB);
+    }).then(function () {
+      var q = pendingLive.splice(0);
+      q.forEach(dispatchLive);
+      try { domScan(); } catch (e) {}
+      log('test sandbox closed; recorded', q.length, 'live events that arrived during the run');
+      return q.length;
+    });
+  }
+  // Everything a test bundle may use. Getters/setters keep it pointed at live state (and at the sandbox while it is open).
+  function testKit() {
+    return {
+      version: VERSION, api: window.waStealth, state: state, instance: instance,
+      get config() { return config; }, set config(c) { config = normalizeConfig(c); },
+      get hf() { return hf; }, set hf(v) { hf = Object.assign(defaultFilters(), v || {}); hfLoaded = true; },
+      get panel() { return panelEl; }, get virt() { return virt; }, get dbName() { return DB_NAME; },
+      consts: { KINDS: KINDS, CATS: CATS, KIND_LABELS: KIND_LABELS, STATUS_JID: STATUS_JID, EXPORT_FORMATS: EXPORT_FORMATS, SANDBOX_DB: SANDBOX_DB },
+      sandbox: { enter: sandboxEnter, exit: sandboxExit, get active() { return !!sandboxSaved; } },
+      fn: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, tx: tx, filterRecords: filterRecords, recordFlags: recordFlags,
+        entryViews: entryViews, buildXlsx: buildXlsx, buildHtml: buildHtml, buildMarkdown: buildMarkdown, unzipEntries: unzipEntries, crc32: crc32, exportAs: exportAs,
+        exportRecords: exportRecords, chatRecords: chatRecords, planPrune: planPrune, pruneRetention: pruneRetention, importHistory: importHistory, importConfig: importConfig,
+        parseConfigInput: parseConfigInput, toggleIgnore: toggleIgnore, isIgnored: isIgnored, recCfg: recCfg, effCfg: effCfg, kindCfg: kindCfg, captureAllowed: captureAllowed,
+        normalizeConfig: normalizeConfig, loadConfig: loadConfig, saveConfig: saveConfig, showPanel: showPanel, renderHistory: renderHistory, showSettingsPanel: showSettingsPanel,
+        showChatOverride: showChatOverride, showKindOverride: showKindOverride, showStatusPanel: showStatusPanel, dataURLToBlob: dataURLToBlob, keyLabel: keyLabel,
+        jidKind: jidKind, recordKind: recordKind, recordKey: recordKey, msgCategory: msgCategory, layerSummary: layerSummary, selfTest: selfTest, setPresence: setPresence,
+        presenceGate: presenceGate, hookFn: hookFn, checkLastSeen: checkLastSeen, fillFromId: fillFromId, parseId: parseId, isOwnId: isOwnId, closeWasUi: closeWasUi,
+        waHookCount: waHookCount, presHookCount: presHookCount, filterSummary: filterSummary, exportConfig: exportConfig, collectSettings: collectSettings,
+        applySettings: applySettings, configImportSummary: configImportSummary, normalizePrefs: normalizePrefs, setPref: setPref },
+      get tunables() { return { LOG_MAX: LOG_MAX, WA_SCAN_MAX: WA_SCAN_MAX, sweepOn: !!sweepTimer }; },
+      get prefs() { return prefs; }
+    };
+  }
+  var testBundle = null, lastBundleRun = null, bundleRunning = false;
+  // Debug on -> activate the bundle that the second @require registered (it does nothing until then).
+  function loadTestBundle() {
+    var b = window.__wasTestBundle;
+    if (!b || typeof b.create !== 'function') { testBundle = null; logW('test bundle not loaded: check the wa-stealth-tests.js @require line (or load it from a file in Debug > Tests)'); return null; }
+    if (b.minWas && cmpVer(VERSION, b.minWas) < 0) { testBundle = null; logW('test bundle v' + b.version + ' needs WAS ' + b.minWas + '+'); return null; }
+    if (!testBundle || testBundle.version !== b.version) log('test bundle v' + b.version + ' activated (' + (b.suiteNames || []).length + ' suites)');
+    testBundle = b;
+    return b;
+  }
+  function cmpVer(a, b) { a = String(a).split('.').map(Number); b = String(b).split('.').map(Number); for (var i = 0; i < 3; i++) { if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0) ? -1 : 1; } return 0; }
+  function runBundle(only, onProgress) {
+    if (bundleRunning) return Promise.reject(new Error('a run is already in progress'));
+    var b = testBundle || loadTestBundle(); if (!b) return Promise.reject(new Error('test bundle not loaded'));
+    bundleRunning = true;
+    var kit = testKit(), suites = b.create(kit).filter(function (s) { return !only || !only.length || only.indexOf(s.id) > -1; });
+    var report = { bundle: b.version, was: VERSION, at: nowISO(), suites: [], pageErrors: [] }, t0 = Date.now();
+    // capture downloads and page errors for the duration of the run
+    var downloads = [], origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { if (this.download && /^blob:/.test(this.href)) { downloads.push({ name: this.download, href: this.href }); return; } return origClick.apply(this, arguments); };
+    var onErr = function (e) { report.pageErrors.push(String((e.error && e.error.message) || e.message || e)); };
+    var onRej = function (e) { report.pageErrors.push('rejection: ' + String((e.reason && e.reason.message) || e.reason)); };
+    window.addEventListener('error', onErr); window.addEventListener('unhandledrejection', onRej);
+    var chain = Promise.resolve();
+    suites.forEach(function (s) {
+      chain = chain.then(function () {
+        var res = { id: s.id, name: s.name, sandbox: !s.live, pass: 0, fail: 0, checks: [], ms: 0 }, st = Date.now();
+        report.suites.push(res);
+        if (onProgress) onProgress(report, s);
+        var t = makeTestCtx(res, downloads);
+        return (s.live ? sandboxExit() : sandboxEnter()).then(function () { return s.run(t, kit); })
+          .catch(function (e) { res.fail++; res.checks.push({ name: 'suite crashed', ok: false, info: (e && (e.stack || e.message)) || String(e) }); })
+          .then(function () { res.ms = Date.now() - st; closeWasUi(true); });
+      });
+    });
+    return chain.then(function () { return sandboxExit(); }, function (e) { return sandboxExit().then(function () { throw e; }); }).then(function (replayed) {
+      HTMLAnchorElement.prototype.click = origClick;
+      window.removeEventListener('error', onErr); window.removeEventListener('unhandledrejection', onRej);
+      downloads.forEach(function (d) { try { URL.revokeObjectURL(d.href); } catch (e) {} });
+      report.ms = Date.now() - t0; report.replayedLiveEvents = replayed || 0;
+      report.pass = report.suites.reduce(function (a, s) { return a + s.pass; }, 0); report.fail = report.suites.reduce(function (a, s) { return a + s.fail; }, 0);
+      lastBundleRun = report; bundleRunning = false;
+      log('test suites: ' + report.pass + ' passed, ' + report.fail + ' failed in ' + report.ms + ' ms (bundle v' + b.version + ')');
+      return report;
+    }, function (e) {
+      HTMLAnchorElement.prototype.click = origClick; window.removeEventListener('error', onErr); window.removeEventListener('unhandledrejection', onRej);
+      bundleRunning = false; throw e;
+    });
+  }
+  // Per-suite helpers handed to every test.
+  function makeTestCtx(res, downloads) {
+    var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+    var q = function (sel, root) { return typeof sel === 'string' ? (root || document).querySelector(sel) : sel; };
+    var t = {
+      check: function (name, cond, info) { var ok = !!cond; res[ok ? 'pass' : 'fail']++; res.checks.push({ name: name, ok: ok, info: ok ? '' : (info === undefined ? '' : safeStringify(info, 3, 0)).slice(0, 600) }); return ok; },
+      note: function (name, info) { res.checks.push({ name: name, ok: true, note: true, info: info == null ? '' : String(info).slice(0, 300) }); },
+      sleep: sleep,
+      waitFor: function (fn, ms) { var end = Date.now() + (ms || 3000); return new Promise(function (r) { (function poll() { var v; try { v = fn(); } catch (e) {} if (v || Date.now() > end) return r(v); setTimeout(poll, 50); })(); }); },
+      q: q, qa: function (sel, root) { return [].slice.call((root || document).querySelectorAll(sel)); },
+      click: function (sel, root) { var el = q(sel, root); if (!el) throw new Error('not found: ' + sel); el.click(); return el; },
+      outside: function () { document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); },
+      esc: function () { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
+      set: function (el, v, evt) { el = q(el); el.value = v; el.dispatchEvent(new Event(evt || 'change', { bubbles: true })); return el; },
+      text: function (sel) { var el = q(sel); return el ? el.textContent : ''; },
+      confirmText: function () { var d = document.getElementById('wa-stealth-confirm'); return d ? d.textContent : ''; },
+      confirmOK: function () { var b = [].slice.call(document.querySelectorAll('#wa-stealth-confirm button')).filter(function (x) { return x.textContent === 'OK'; })[0]; if (!b) throw new Error('no confirm dialog'); b.click(); },
+      menuPick: function (label) { var it = [].slice.call(document.querySelectorAll('#wa-stealth-menu > div')).filter(function (d) { return d.textContent === label; })[0]; if (!it) throw new Error('menu item not found: ' + label); it.click(); },
+      downloads: downloads,
+      lastDownload: function () { return downloads[downloads.length - 1] || null; },
+      downloadBlob: function (d) { d = d || downloads[downloads.length - 1]; return fetch(d.href).then(function (r) { return r.blob(); }); }
+    };
+    return t;
+  }
+  function bundleReportText(r) {
+    var lines = ['WAS test suites \u00b7 bundle v' + r.bundle + ' \u00b7 WAS v' + r.was + ' \u00b7 ' + r.at + ' \u00b7 ' + r.ms + ' ms', r.pass + ' passed, ' + r.fail + ' failed' + (r.replayedLiveEvents ? ' \u00b7 ' + r.replayedLiveEvents + ' live events recorded after the run' : ''), ''];
+    r.suites.forEach(function (s) {
+      lines.push((s.fail ? '\u2716 ' : '\u2714 ') + s.name + ' \u2014 ' + s.pass + ' passed, ' + s.fail + ' failed (' + s.ms + ' ms' + (s.sandbox ? ', sandbox' : ', live') + ')');
+      s.checks.forEach(function (c) { if (!c.ok || c.note) lines.push('    ' + (c.note ? '\u00b7 ' : 'FAIL ') + c.name + (c.info ? ' :: ' + c.info : '')); });
+    });
+    if (r.pageErrors.length) { lines.push('', 'Page errors during the run:'); r.pageErrors.slice(0, 20).forEach(function (e) { lines.push('  ' + e); }); }
+    return lines.join('\n');
+  }
+
   function diagnostics() {
     var W = window.WPP;
     return Promise.all([idb.all(), idb.getSetting('snippets')]).then(function (rr) {
@@ -2330,7 +3286,7 @@
         metaLoader: { __d: typeof window.__d, require: typeof window.require, guard: Object.assign({}, instance.loader), loaderType: (W && W.loader && W.loader.loaderType) || null },
         wpp: { present: !!W, loader: !!(W && W.loader), isReady: !!(W && W.isReady), isFullReady: !!(W && W.isFullReady), webpackModules: modCount,
           apis: { openChatAt: !!(W && W.chat && W.chat.openChatAt), openChatBottom: !!(W && W.chat && W.chat.openChatBottom), downloadMedia: !!(W && W.chat && W.chat.downloadMedia), getPnLidEntry: !!(W && W.contact && W.contact.getPnLidEntry), MsgStore: !!(W && W.whatsapp && W.whatsapp.MsgStore) } },
-        stealth: { on: state.on, internalHooks: waHookCount(), wajsHooks: state.hooks.length - waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked,
+        stealth: { on: state.on, presence: Object.assign({}, config.presence), presenceHooks: presHookCount(), presenceBlocked: state.presenceBlocked, testing: state.testing, internalHooks: waHookCount(), wajsHooks: state.hooks.length - waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked,
           eventsBound: eventsBound, events: Object.assign({}, state.counts), waModuleMarkers: Object.assign({}, state.waMarkers),
           spoof: { visibilityState: document.visibilityState, hidden: document.hidden } },
         dom: { chatOpen: !!active, messageNodes: nodes.length, domIdsResolved: resolved + '/' + sample.length, deletedPlaceholdersVisible: deletedVisible, msgStoreModels: storeN, selectors: selectorCounts() },
@@ -2348,11 +3304,20 @@
         debug: state.debug,
         snippets: snips.map(function (s) { return { name: s.name, autorun: !!s.autorun, chars: (s.code || '').length }; }),
         recentErrors: logBuf.filter(function (l) { return l.l === 'error' || l.l === 'warn'; }).slice(-30).map(function (l) { return fmtLine(l).slice(0, 600); }),
-        recentLog: logBuf.slice(-40).map(function (l) { return fmtLine(l).slice(0, 300); })
+        recentLog: logBuf.slice(-40).map(function (l) { return fmtLine(l).slice(0, 300); }),
+        testBundle: { loaded: !!window.__wasTestBundle, version: window.__wasTestBundle && window.__wasTestBundle.version, active: !!testBundle,
+          lastRun: lastBundleRun ? { at: lastBundleRun.at, bundle: lastBundleRun.bundle, pass: lastBundleRun.pass, fail: lastBundleRun.fail, ms: lastBundleRun.ms,
+            suites: lastBundleRun.suites.map(function (x) { return x.id + ' ' + x.pass + '/' + (x.pass + x.fail); }),
+            failures: lastBundleRun.suites.reduce(function (a, x) { return a.concat(x.checks.filter(function (c) { return !c.ok; }).map(function (c) { return x.id + ': ' + c.name + (c.info ? ' :: ' + c.info : ''); })); }, []).slice(0, 40),
+            pageErrors: lastBundleRun.pageErrors.slice(0, 10) } : null },
+        selfTest: lastSelfTest ? { at: lastSelfTest.at, summary: lastSelfTest.summary, problems: lastSelfTest.results.filter(function (r) { return r.status === 'fail' || r.status === 'warn'; }), all: lastSelfTest.results.map(function (r) { return r.status + ' ' + r.name; }) } : null
       };
     });
   }
-  function diagnosticsText() { return diagnostics().then(function (d) { return redact(JSON.stringify(d, null, 2)); }); }
+  function diagnosticsText() {
+    var fresh = lastSelfTest && Date.now() - toMs(lastSelfTest.at) < 60000;
+    return (fresh ? Promise.resolve() : selfTest().catch(function (e) { logE('self-test crashed', e); })).then(diagnostics).then(function (d) { return redact(JSON.stringify(d, null, 2)); });
+  }
 
   function runCode(code) {
     return new Promise(function (res, rej) {
@@ -2398,7 +3363,7 @@
   function setDebug(on) {
     state.debug = !!on;
     idb.putSetting('debug', state.debug);
-    if (state.debug) whenBody(showDebug); else hideDebug();
+    if (state.debug) { loadTestBundle(); whenBody(showDebug); } else { hideDebug(); testBundle = null; }
     var cb = document.getElementById('was-debug'); if (cb) cb.checked = state.debug;
     log('debug window', state.debug ? 'ON' : 'OFF');
     return state.debug;
@@ -2419,7 +3384,7 @@
         '<button data-dbg="diag" style="' + ACC + '">Copy diagnostics</button>' +
         '<button data-dbg="close" title="Close (turns debug off)" style="' + BTN + '">\u00d7</button></div>' +
       '<div style="display:flex;gap:4px;padding:5px 8px;border-bottom:1px solid #2a3942">' +
-        '<button data-tab="console" style="' + BTN + '">Console</button><button data-tab="dom" style="' + BTN + '">DOM</button><button data-tab="js" style="' + BTN + '">JS</button></div>' +
+        '<button data-tab="console" style="' + BTN + '">Console</button><button data-tab="dom" style="' + BTN + '">DOM</button><button data-tab="js" style="' + BTN + '">JS</button><button data-tab="tests" style="' + BTN + '">Tests</button></div>' +
       '<div data-dbg="body" style="flex:1;overflow:auto;padding:8px;min-height:0"></div>';
     document.body.appendChild(el);
     dbg.el = el;
@@ -2467,6 +3432,7 @@
     dbg.el.querySelectorAll('[data-tab]').forEach(function (b) { b.style.background = b.getAttribute('data-tab') === dbg.tab ? '#128c4a' : '#2a3942'; });
     if (dbg.tab === 'console') renderConsoleTab(body);
     else if (dbg.tab === 'dom') renderDomTab(body);
+    else if (dbg.tab === 'tests') renderTestsTab(body);
     else renderJsTab(body);
   }
 
@@ -2746,6 +3712,13 @@
   var escBound = false;
   function bindEsc() {
     if (escBound) return; escBound = true;
+    // Ctrl+Alt+W: show the badge (if hidden) and toggle the WAS panel - the way back when the badge is hidden.
+    document.addEventListener('keydown', function (e) {
+      if (!(e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && (e.key === 'w' || e.key === 'W' || e.code === 'KeyW'))) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!state.badge) setBadge(true);
+      showPanel();
+    }, true);
     document.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
       if (closeTopModal()) { e.stopImmediatePropagation(); e.preventDefault(); }
@@ -2825,18 +3798,42 @@
     });
   }
 
+  // After a retention / size change: if stored entries are now out of bounds, show them and ask (instead of silently deleting).
+  var rulePruneTimer = null;
+  function offerPruneAfterRuleChange() {
+    clearTimeout(rulePruneTimer);
+    rulePruneTimer = setTimeout(function () {
+      planPrune().then(function (plan) {
+        if (!plan.records.length && !plan.blobs.length) return;
+        if (document.getElementById('wa-stealth-confirm')) return;
+        waConfirm('Rules changed. With the new rules:\n\n' + planText(plan) + '\n\nPrune now? (If you cancel, the hourly sweep will apply the rules later.)', function () {
+          pruneRetention(plan).then(function (r) { toast('Pruned ' + r.deleted + ' entries, dropped ' + r.blobsDropped + ' attachments'); });
+        });
+      });
+    }, 600);
+  }
+  // After an import, imported entries may already be past retention: say so and offer to prune now.
+  function offerPruneAfterImport(summary) {
+    return planPrune().then(function (plan) {
+      if (!plan.records.length && !plan.blobs.length) { waInfo(summary); return; }
+      waConfirm(summary + '\n\nSome stored entries are outside your retention / size rules (the hourly sweep would remove them):\n\n' + planText(plan) + '\n\nPrune them now?', function () {
+        pruneRetention(plan).then(function (r) { toast('Pruned ' + r.deleted + ' entries, dropped ' + r.blobsDropped + ' attachments'); });
+      });
+    });
+  }
+
   // ---------- Public API ----------
   window.waStealth = {
     version: VERSION,
-    on: function () { state.on = true; updateBadge(); return this.status(); },
-    off: function () { state.on = false; updateBadge(); log('OFF'); return this.status(); },
-    badge: function (show) { state.badge = show !== false; updateBadge(); return state.badge; },
+    on: function () { setStealth(true); return this.status(); },
+    off: function () { setStealth(false); return this.status(); },
+    badge: function (show) { setBadge(show !== false); return state.badge; },
     debug: function (on) { return setDebug(on !== false); },
     diagnostics: diagnostics,
     copyDiagnostics: function () { return diagnosticsText().then(copyText); },
     logs: function () { return logBuf.map(fmtLine).join('\n'); },
     status: function () {
-      var s = { version: VERSION, waJs: window.WPP && window.WPP.version, duplicates: instance.duplicates, on: state.on, wppReady: state.wppReady, internalHooks: waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
+      var s = { version: VERSION, waJs: window.WPP && window.WPP.version, duplicates: instance.duplicates, on: state.on, wppReady: state.wppReady, internalHooks: waHookCount(), presenceHooks: presHookCount(), presence: Object.assign({}, config.presence), presenceBlocked: state.presenceBlocked, hooks: state.hooks.slice(), blocked: state.blocked, eventsBound: eventsBound, events: Object.assign({}, state.counts), db: DB_NAME };
       log('status', s);
       if (!s.internalHooks) logW('WARNING: WhatsApp receipt functions not hooked = do not trust stealth.');
       if (instance.duplicates) logW('WARNING: ' + (instance.duplicates + 1) + ' copies of WAS are installed. Remove the extra one in Tampermonkey.');
@@ -2863,8 +3860,16 @@
     fullReset: fullReset,
     importConfig: importConfig,
     importHistoryDetailed: importHistory,
+    selfTest: selfTest,
+    runTests: function (only) { if (!testBundle) loadTestBundle(); return runBundle(only ? [].concat(only) : null); },
+    testReport: function () { return lastBundleRun ? bundleReportText(lastBundleRun) : 'No suite run yet: waStealth.runTests()'; },
+    selfTestReport: function () { return (lastSelfTest ? Promise.resolve(lastSelfTest) : selfTest()).then(selfTestText); },
     prune: pruneRetention,
+    planPrune: planPrune,
+    presence: function (patch) { return patch ? setPresence(patch) : Object.assign({ status: presenceStatusText() }, config.presence); },
+    lastSeen: function (jid) { return checkLastSeen(normJid(jid)); },
     _test: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, domScan: domScan, decorate: decorate, renderHistory: renderHistory, installHooks: installHooks, parseId: parseId, fillFromId: fillFromId, resolveInfo: resolveInfo, recordLabels: recordLabels, runCode: runCode, showPanel: showPanel, inspectEl: inspectEl, renderDebugTab: renderDebugTab, dbg: dbg, uniqueSel: uniqueSel, genericSel: genericSel,
+      testKit: testKit, sandboxEnter: sandboxEnter, sandboxExit: sandboxExit,
       captureAllowed: captureAllowed, effCfg: effCfg, recCfg: recCfg, msgCategory: msgCategory, normalizeConfig: normalizeConfig, setConfig: function (c) { config = normalizeConfig(c); }, getConfig: function () { return config; }, pruneRetention: pruneRetention, legacyBackfill: legacyBackfill, purgeOwnRecords: purgeOwnRecords, stripFakeEdits: stripFakeEdits, isOwnId: isOwnId, showSettingsPanel: showSettingsPanel, showStatusPanel: showStatusPanel, showMessageHistory: showMessageHistory, statusContacts: statusContacts, mimeToWaType: mimeToWaType, showChatOverride: showChatOverride, resetSettings: resetSettings, exportCache: exportCache }
   };
 
@@ -2887,12 +3892,19 @@
   loadConfig();
   applyTheme('light'); // user default = white; overridden below by the stored choice
   idb.getSetting('theme').then(function (r) { applyTheme((r && r.v) || 'light'); });
-  idb.getSetting('debug').then(function (r) { state.debug = !!(r && r.v); if (state.debug) whenBody(showDebug); });
-  setTimeout(runAutoSnippets, 30000); // fallback if wa-js never reports ready
+  idb.getSetting('debug').then(function (r) { state.debug = !!(r && r.v); if (state.debug) { loadTestBundle(); whenBody(showDebug); } });
+  // saved switches + tunables: stealth / badge state, log size, rescans, sweep interval, autorun delay
+  loadPrefs().then(function (p) {
+    applyPrefs();
+    if (p.stealthOn === false) { state.on = false; logW('stealth is OFF (saved setting) - receipts are being sent'); whenBody(function () { setTimeout(function () { toast('WAS: stealth is OFF (your saved setting) \u2014 receipts are being sent'); }, 1500); }); }
+    if (p.badge === false) { state.badge = false; whenBody(function () { setTimeout(function () { toast('WAS badge hidden \u2014 Ctrl+Alt+W shows it'); }, 2500); }); }
+    updateBadge();
+    setTimeout(runAutoSnippets, p.autorunDelaySec * 1000); // fallback if wa-js never reports ready
+  });
   bindEsc();
   waitForWPP(); observe();
   setInterval(updateBadge, 5000);
-  setInterval(function () { if (config) pruneRetention(); }, 3600000); // hourly retention/size sweep
+  // retention / size sweep: scheduled by applyPrefs() (default hourly)
   instance.onDuplicate = function (msg) { logE(msg); whenBody(function () { updateBadge(); waInfo(msg); }); };
   log('WAS - WhatsApp Stealth loaded v' + VERSION + ', stealth ON. waStealth.status() to verify. Badge on the left edge; click it for history.');
 })();
