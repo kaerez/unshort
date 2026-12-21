@@ -11,7 +11,7 @@
  */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = '1.5.0';
+  var BUNDLE_VERSION = '1.6.0';
   var SUITES = [
     ['live', 'Live: hooks & loader'], ['rules', 'Rules engine'], ['migration', 'Legacy migration'], ['capture', 'Capture'],
     ['panel', 'History panel & list'], ['exports', 'Exports'], ['io', 'Imports / exports'], ['prune', 'Pruning'], ['settings', 'Settings & status UI'], ['chat', 'Chat buttons & play guard'], ['receipts', 'Receipts: delivered / read / played'], ['media', 'Media capture & download keys']
@@ -111,7 +111,11 @@
         kit.state.hooks = kit.state.hooks.filter(function (h) { return h.indexOf('PRES.selftest') !== 0; });
         kit.state.hookRefs = kit.state.hookRefs.filter(function (h) { return h.path !== 'PRES.selftest'; });
         kit.state.presenceBlocked = pb;
-        return fn.checkLastSeen(J.grp).then(function () { t.check('lastSeen rejects groups', false); }, function (e) { t.check('lastSeen rejects groups', /1:1/.test(e.message), e.message); });
+        return fn.checkLastSeen(J.grp).then(function () { t.check('lastSeen rejects groups', false); }, function (e) { t.check('lastSeen rejects groups', /1:1/.test(e.message), e.message); })
+          .then(function () { return kit.api.selfTest(); }).then(function (r) {
+            var bad = r.results.filter(function (x) { return x.status === 'fail'; }).map(function (x) { return x.name + ': ' + x.info; });
+            t.check('built-in self-test: no failures (' + r.results.length + ' checks)', !bad.length, bad);
+          });
       } },
 
       // ---------------------------------------------------------------- rules ----------------------------------------------------------------
@@ -448,12 +452,13 @@
             t.check('button from WhatsApp\u2019s label when not captured (Hebrew)', has(N.h));
             var rb = N.r.querySelector('[data-was="History"]'), bub = N.r.querySelector('.message-in');
             var br = rb && rb.getBoundingClientRect(), bb = bub.getBoundingClientRect();
-            t.check('RTL bubble at the right edge: button placed left of it, on screen', rb && N.r.dataset.wasRight && br.right <= bb.left + 1 && br.left >= 0, { side: N.r.dataset.wasRight ? 'right' : 'left', btn: br && [br.left, br.right], bubble: [bb.left, bb.right] });
+            t.check('RTL bubble at the right edge: button bar placed left of it, on screen', rb && N.r.dataset.wasSide === 'left' && br.right <= bb.left + 1 && br.left >= 0, { side: N.r.dataset.wasSide, btn: br && [br.left, br.right], bubble: [bb.left, bb.right] });
             var lb = N.e.querySelector('[data-was="History"]').getBoundingClientRect(), eb = N.e.querySelector('.message-in').getBoundingClientRect();
-            t.check('LTR bubble: button right of it', N.e.dataset.wasLeft && lb.left >= eb.right - 1, { btn: [lb.left, lb.right], bubble: [eb.left, eb.right] });
+            t.check('LTR bubble: button bar right of it, clear of WhatsApp controls', N.e.dataset.wasSide === 'right' && lb.left >= eb.right - 1, { btn: [lb.left, lb.right], bubble: [eb.left, eb.right] });
             t.check('tooltip says what was captured', /2 versions/.test(N.e.querySelector('[data-was="History"]').title) && /deletion/.test(N.d.querySelector('[data-was="History"]').title));
             fn.decorate();
             t.check('decorating again adds no duplicates', N.e.querySelectorAll('[data-was="History"]').length === 1);
+            t.check('all WAS buttons live in one bar (no stacking overlap)', N.e.querySelectorAll('[data-was-bar]').length === 1 && N.e.querySelector('[data-was-bar]').contains(N.e.querySelector('[data-was="History"]')));
             N.e.querySelector('[data-was="History"]').click();
             return t.waitFor(function () { return document.getElementById('wa-stealth-msg'); }, 2000);
           }).then(function (pop) {
@@ -465,7 +470,20 @@
             return t.waitFor(function () { return /Nothing was captured/.test(t.confirmText()); }, 2000);
           }).then(function (ok) {
             t.check('uncaptured message: explains nothing was captured', ok, t.confirmText().slice(0, 120));
-            t.esc();
+            t.esc(); return t.sleep(60);
+          }).then(function () {
+            // History modal shows an attachment for ANY media type (voice / video / document), not just images
+            var now = new Date().toISOString();
+            var mkRec = function (hash, wt, mt) { return { id: rid(J.a, hash), chatId: J.a, type: wt, waType: wt, ts: Date.now(), seenAt: now, deletedAt: now, versions: [{ text: '(content not captured before deletion)', at: now, kind: 'unknown-prior' }], media: { directPath: '/x', mediaKey: fn.bytesToB64(new Uint8Array(32)), filehash: 'FH' + hash, type: wt, mimetype: mt } }; };
+            var checkModal = function (rec) {
+              return fn.idb.put(rec).then(function () { fn.showMessageHistory(rec); return t.waitFor(function () { return document.getElementById('wa-stealth-msg'); }, 2000); }).then(function (pop) {
+                var md = pop && pop.querySelector('#was-mh-media');
+                t.check('history modal shows attachment controls for ' + rec.waType, !!md && md.style.display !== 'none' && /View \/ Play/.test(md.textContent) && md.textContent.indexOf(rec.waType) > -1, md && md.textContent.slice(0, 50));
+                t.esc(); return t.sleep(60);
+              });
+            };
+            return checkModal(mkRec('MV1', 'ptt', 'audio/ogg')).then(function () { return checkModal(mkRec('MV2', 'video', 'video/mp4')); }).then(function () { return checkModal(mkRec('MV3', 'document', 'application/pdf')); });
+          }).then(function () {
             return fn.idb.del(rid(J.a, 'FIXE1'));
           }).then(function () { return t.sleep(450); }).then(function () {
             t.check('deleting the captured entry removes its button', !N.e.querySelector('[data-was="History"]') && !kit.histIdx.FIXE1);
@@ -523,28 +541,22 @@
       receipts: { run: function (t) {
         var R = kit.rcpt, st = kit.state;
         var ref = st.hookRefs.filter(function (h) { return h.path === 'RCPT.stanza'; })[0];
-        if (!ref) { t.check('receipt filter installed on WhatsApp\u2019s stanza encoder', false, st.hooks); return; }
-        t.check('receipt filter installed on WhatsApp\u2019s stanza encoder', !!ref);
-        var enc = function (n) { return ref.obj.encodeStanza(n); };
-        var Ctor = (ref.obj.__wasTestCtor) || (window.WapNode) || function WapNode(tag, attrs, content) { this.tag = tag; this.attrs = attrs; this.content = content; };
+        t.check('receipt filter installed on WhatsApp\u2019s stanza encoder', !!ref, st.hooks);
+        if (!ref) return;
+        var Ctor = window.WapNode || function WapNode(tag, attrs, content) { this.tag = tag; this.attrs = attrs; this.content = content; };
         var N = function (attrs, content) { return new Ctor('receipt', attrs, content || null); };
-        var savedOn = st.on, savedSend = st.stanzaSend, savedPend = st.pendingRead;
-        var captured = [];
-        // Spy on what reaches WhatsApp's real encoder without changing it: wrap the original under the filter.
-        var spyNode = function (n) { var a = n && n.attrs || {}; return { id: a.id, type: a.type, to: a.to, participant: a.participant, cls: n && n.constructor && n.constructor.name }; };
-        var lastOut = function () { return captured[captured.length - 1]; };
-        // Find the original WhatsApp function the filter wraps by sending a probe and reading the mock log if present.
+        var enc = function (n) { return ref.obj.encodeStanza(n); };
         var useMockLog = Array.isArray(window.__encoded);
-        var out = function (n) { enc(n); if (useMockLog) { var e = window.__encoded[window.__encoded.length - 1]; captured.push({ id: e.attrs.id, type: e.attrs.type, to: e.attrs.to, participant: e.attrs.participant, cls: e.cls }); return lastOut(); } return null; };
-        if (!useMockLog) { t.note('live WhatsApp page: encoder-level checks need the test mock; decision table checked instead'); }
-        R.reset(); st.on = true;
-        kit.config = { global: {} };
-        t.check('decision table', fn.receiptDecision('read', { on: true }) === 'inactive' && fn.receiptDecision('played', { on: true }) === 'inactive' && fn.receiptDecision('', { on: true }) === 'pass' &&
-          fn.receiptDecision('', { on: true, hideDelivered: true }) === 'inactive' && fn.receiptDecision('read', { on: false }) === 'pass' && fn.receiptDecision('read', { on: true, allowed: true }) === 'pass');
+        var out = function (n) { enc(n); if (useMockLog) { var e = window.__encoded[window.__encoded.length - 1]; return { id: e.attrs.id, type: e.attrs.type, to: e.attrs.to, participant: e.attrs.participant, cls: e.cls }; } return null; };
+        var savedOn = st.on, savedSend = st.stanzaSend, savedPend = st.pendingRead;
+        R.reset(); st.on = true; kit.config = { global: {} };
+        // decision table (delivered always passes now)
+        t.check('decision: read / played blocked, delivered + off + allowed pass', fn.receiptDecision('read', { on: true }) === 'inactive' && fn.receiptDecision('played', { on: true }) === 'inactive' &&
+          fn.receiptDecision('', { on: true }) === 'pass' && fn.receiptDecision('read', { on: false }) === 'pass' && fn.receiptDecision('read', { on: true, allowed: true }) === 'pass');
         t.check('protocol jids map to WhatsApp Web jids', fn.waJid('10000000001:7@s.whatsapp.net') === J.a && fn.waJid(J.grp) === J.grp && fn.waJid('') === '');
-        if (!useMockLog) { st.on = savedOn; return; }
+        if (!useMockLog) { t.note('live page: encoder-level checks need the test mock'); st.on = savedOn; kit.config = null; return; }
         var o1 = out(N({ id: 'D1', to: '10000000001@s.whatsapp.net' }));
-        t.check('delivered passes by default (global send)', o1.type === undefined && R.state.D1 && R.state.D1.d === 1 && !!R.tpl.D1, o1);
+        t.check('delivered always passes, kept as a template (not held, not rewritten)', o1.type === undefined && !!R.tpl.D1 && !(R.state.D1 && R.state.D1.held), o1);
         var o2 = out(N({ id: 'R1', to: J.a, type: 'read', t: '1' }));
         t.check('read -> inactive while stealth is on', o2.type === 'inactive' && R.stats.rewritten.read === 1, o2);
         var o3 = out(N({ id: 'P1', to: J.a, type: 'played' }));
@@ -552,41 +564,55 @@
         var o4 = out(N({ id: 'RS1', to: J.a, type: 'read-self' }));
         t.check('read-self (your own devices) passes unchanged', o4.type === 'read-self');
         t.check('rewritten node keeps WhatsApp\u2019s node class', o2.cls === o1.cls && o1.cls && o1.cls !== 'Object', [o1.cls, o2.cls]);
-        kit.config = { global: { hideDelivered: true }, overrides: (function () { var o = {}; o[J.b] = { hideDelivered: false }; o[J.c] = { hideDelivered: true }; return o; })() };
-        var o5 = out(N({ id: 'H1', to: J.a }));
-        t.check('global hide: delivered -> inactive, held, receipt kept', o5.type === 'inactive' && R.state.H1.held === 1 && !!R.tpl.H1 && !R.state.H1.d, o5);
-        var o6 = out(N({ id: 'H2', to: J.b }));
-        t.check('chat override "send" beats global hide', o6.type === undefined && R.state.H2.d === 1);
-        kit.config = { global: {}, overrides: (function () { var o = {}; o[J.c] = { hideDelivered: true }; return o; })(), kinds: {} };
-        var o7 = out(N({ id: 'G1', to: J.grp, participant: J.c }));
-        var o8 = out(N({ id: 'G2', to: J.grp, participant: J.d }));
-        t.check('group: hide set on the sender applies (stricter wins)', o7.type === 'inactive' && o8.type === undefined, [o7, o8]);
-        kit.config = { global: {}, kinds: { status: { hideDelivered: true } } };
-        var o9 = out(N({ id: 'S1', to: J.st, participant: J.a }));
-        var o10 = out(N({ id: 'D9', to: J.a }));
-        t.check('kind rule: statuses hidden, DMs still sent', o9.type === 'inactive' && o10.type === undefined, [o9, o10]);
-        kit.config = { global: { hideDelivered: true } };
-        var lst = N({ id: 'L1', to: J.a }, [new Ctor('list', {}, [new Ctor('item', { id: 'L2' }, null), new Ctor('item', { id: 'L3' }, null)])]);
-        out(lst);
-        t.check('list receipts: every message in the list is held', ['L1', 'L2', 'L3'].every(function (i) { return R.state[i] && R.state[i].held && R.tpl[i]; }));
+        // delivered no longer configurable to hide: a chat kind / chat rule never changes delivered
+        kit.config = { global: {}, kinds: { status: {} }, overrides: {} };
+        t.check('no hideDelivered anywhere in config / rcptAvail', !('hideDelivered' in fn.recCfg({ chatId: J.a })) && o1.type === undefined);
+        // outbound monitor: a content message counts as a send; a receipt does not
+        var sBefore = R.outbound.sends, tBefore = R.outbound.total;
+        out(N({ id: 'RX', to: J.a, type: 'read' }));
+        t.check('receipt stanza is not counted as a content send', R.outbound.sends === sBefore && R.outbound.total > tBefore);
+        enc(new Ctor('message', { id: 'MSG1', to: J.a, type: 'text' }, null));
+        t.check('a real message stanza increments outbound.sends', R.outbound.sends === sBefore + 1 && R.outbound.recent.slice(-1)[0].to === J.a, R.outbound.recent.slice(-1));
         st.on = false;
-        var o11 = out(N({ id: 'R2', to: J.a, type: 'read' })), o12 = out(N({ id: 'H3', to: J.a }));
-        t.check('stealth off: read and delivered pass, marked as sent', o11.type === 'read' && o12.type === undefined && R.state.R2.r === 1 && R.state.H3.d === 1);
+        var o11 = out(N({ id: 'R2', to: J.a, type: 'read' }));
+        t.check('stealth off: read passes, marked sent', o11.type === 'read' && R.state.R2.r === 1);
         st.on = true;
-        // Sending held receipts: a fake sender that pushes the node through the real encoder (as WhatsApp would).
+        // send read via the kept template
         var sent = [];
-        st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function (n) { sent.push(spyNode(n)); var e = out(n); sent[sent.length - 1].encodedType = e.type; return Promise.resolve({ tag: 'ack' }); } };
-        return fn.sendOwnReceipt('H1', '').then(function () {
+        st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function (n) { var e = out(n); sent.push({ id: n.attrs.id, type: n.attrs.type, encodedType: e.type, cls: n.constructor && n.constructor.name }); return Promise.resolve({ tag: 'ack' }); } };
+        return fn.sendOwnReceipt('D1', 'read').then(function () {
           var s1 = sent[0];
-          t.check('Mark delivered sends the real delivery receipt (not rewritten by the hide rule)', s1 && s1.id === 'H1' && s1.type === undefined && s1.encodedType === undefined && s1.cls === o1.cls, s1);
-          t.check('after Mark delivered: no longer held', !R.state.H1.held && R.state.H1.d === 1);
-          return fn.sendOwnReceipt('L2', 'read');
-        }).then(function () {
-          var s2 = sent[1];
-          t.check('Mark read sends type=read for exactly that message, passes the filter', s2.id === 'L2' && s2.type === 'read' && s2.encodedType === 'read' && R.state.L2.r === 1, s2);
+          t.check('Mark read builds a read receipt from the delivery template, passes the filter', s1.id === 'D1' && s1.type === 'read' && s1.encodedType === 'read' && s1.cls === o1.cls && R.state.D1.r === 1, s1);
           return fn.sendOwnReceipt('NOPE', 'read').then(function () { t.check('no receipt on hand -> error', false); }, function (e) { t.check('no receipt on hand -> error', /no receipt on hand/.test(e.message)); });
         }).then(function () {
-          // In-chat availability and buttons (fixture nodes with full ids; no WhatsApp model)
+          // WhatsApp never acks receipts through this call: state must update at once, and a second click must not send again
+          out(N({ id: 'NA1', to: J.a }));
+          var calls = 0; st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function (n) { calls++; out(n); return new Promise(function () {}); } };
+          var p1 = fn.sendOwnReceipt('NA1', 'read');
+          t.check('no ack: marked read immediately (no 15 s wait)', R.state.NA1 && R.state.NA1.r === 1);
+          var p2 = fn.sendOwnReceipt('NA1', 'read');
+          t.check('double click while in flight: same send, no duplicate receipt', p1 === p2);
+          return Promise.all([p1, p2]).then(function () {
+            t.check('no ack: exactly one receipt sent, resolved as dispatched', calls === 1, calls);
+            out(N({ id: 'FL1', to: J.a }));
+            st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function () { return Promise.reject(new Error('socket down')); } };
+            return fn.sendOwnReceipt('FL1', 'read').then(function () { t.check('failed send rolls back', false); }, function (e) {
+              t.check('failed send: error surfaced, read state rolled back (\u2713 comes back)', /socket down/.test(e.message) && !(R.state.FL1 && R.state.FL1.r), R.state.FL1);
+            });
+          }).then(function () {
+            st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function () { throw new Error('sync boom'); } };
+            out(N({ id: 'FL2', to: J.a }));
+            return fn.sendOwnReceipt('FL2', 'read').then(function () { t.check('synchronous throw is a rejection, not an escape', false); }, function (e) { t.check('synchronous throw is a rejection, not an escape', /sync boom/.test(e.message) && !(R.state.FL2 && R.state.FL2.r)); });
+          }).then(function () {
+            // fail closed: a filter error on a read receipt still sends it as inactive
+            var reads = 0, attrs = { id: 'FC1', type: 'read' };
+            Object.defineProperty(attrs, 'to', { enumerable: true, get: function () { if (reads++ === 0) throw new Error('boom'); return J.a; } });
+            enc(new Ctor('receipt', attrs, null));
+            var last = window.__encoded[window.__encoded.length - 1];
+            t.check('filter error on a read receipt: fails closed (sent as inactive)', last.attrs.id === 'FC1' && last.attrs.type === 'inactive', last.attrs);
+            st.stanzaSend = { deprecatedSendStanzaAndReturnAck: function (n) { var e = out(n); sent.push({ id: n.attrs.id, type: n.attrs.type, encodedType: e.type, cls: n.constructor && n.constructor.name }); return Promise.resolve({ tag: 'ack' }); } };
+          });
+        }).then(function () {
           var fx = document.createElement('div'); fx.id = 'was-test-rcpt'; fx.style.cssText = 'position:fixed;left:-4000px;top:0;width:700px';
           var mk = function (hash, sel) {
             var row = document.createElement('div'); row.setAttribute('role', 'row');
@@ -594,58 +620,46 @@
             var n = document.createElement('div'); n.setAttribute('data-id', 'false_' + J.a + '_' + hash); n.innerHTML = '<div class="message-in" style="width:200px">hi</div>'; row.appendChild(n);
             fx.appendChild(row); return n;
           };
-          var nA = mk('H1', true), nB = mk('L1', true), nD = mk('NOTPL', true); mk('L3', false);
+          out(N({ id: 'U1', to: J.a })); // template for U1 only; U2 has no receipt on hand (tests the mark-up-to path)
+          var nR = mk('D1', true), nU1 = mk('U1', true), nU2 = mk('U2', true);
+          // a voted poll: a checked checkbox INSIDE the bubble must never count as "selected"
+          var nPoll = mk('POLL1', false); nPoll.querySelector('.message-in').innerHTML = 'poll <span role="checkbox" aria-checked="true"></span><input type="checkbox" checked>';
           document.body.appendChild(fx);
-          st.pendingRead = { queryPendingReadReceiptMsgRows: function (chat) { return Promise.resolve(chat === J.a ? [{ id: 'false_' + J.a + '_L1' }, { id: 'false_' + J.a + '_L3' }, { id: 'false_' + J.a + '_NOTPL' }] : []); } };
-          fn.rcptAvail('false_' + J.a + '_L1');
+          t.check('poll option checked inside a bubble is not a selection', fn.selectedMsgNodes().indexOf(nPoll) < 0 && fn.selectedMsgNodes().indexOf(nU1) > -1);
+          st.pendingRead = { queryPendingReadReceiptMsgRows: function (chat) { return Promise.resolve(chat === J.a ? [{ id: 'false_' + J.a + '_U1' }, { id: 'false_' + J.a + '_U2' }] : []); } };
+          fn.rcptAvail('false_' + J.a + '_U1');
           return t.sleep(80).then(function () {
-            var aA = fn.rcptAvail('false_' + J.a + '_H1'), aB = fn.rcptAvail('false_' + J.a + '_L1'), aD = fn.rcptAvail('false_' + J.a + '_NOTPL');
-            t.check('availability: H1 delivered+read already sent -> nothing', aA && !aA.delivered && !aA.read, aA);
-            t.check('availability: L1 held + read pending -> delivered and read', aB && aB.delivered && aB.read, aB);
-            t.check('availability: no receipt on hand, read pending -> read only', aD && !aD.delivered && aD.read, aD);
+            var aR = fn.rcptAvail('false_' + J.a + '_D1'), aU1 = fn.rcptAvail('false_' + J.a + '_U1');
+            t.check('no delivered action exists any more', aR && !('delivered' in aR));
+            t.check('availability: already-read D1 -> nothing; unread U1 -> read', aR && !aR.read && aU1 && aU1.read, { aR: aR, aU1: aU1 });
             t.check('own and channel messages have no receipt actions', fn.rcptAvail('true_' + J.a + '_X') === null && fn.rcptAvail('false_' + J.chan + '_X') === null);
             fn.decorate(); return t.sleep(30);
           }).then(function () {
-            t.check('\u2713 shown only where a receipt is unsent', !!nB.querySelector('[data-was="\u2713"]') && !!nD.querySelector('[data-was="\u2713"]') && !nA.querySelector('[data-was="\u2713"]'));
-            t.check('select mode: selected messages found', fn.selectedMsgNodes().filter(function (n) { return fx.contains(n); }).length === 3);
+            t.check('\u2713 shown only where a receipt is unsent', !!nU1.querySelector('[data-was="\u2713"]') && !!nU2.querySelector('[data-was="\u2713"]') && !nR.querySelector('[data-was="\u2713"]'));
             fn.updateSelBar();
             var bar = document.getElementById('wa-stealth-selbar'), labels = bar ? [].map.call(bar.querySelectorAll('button'), function (b) { return b.textContent; }) : [];
-            t.check('bulk bar offers only what selected messages still need', bar && labels.join('|') === 'Mark delivered (1)|Mark read (2)', labels);
-            var before = sent.length;
-            [].filter.call(bar.querySelectorAll('button'), function (b) { return /Mark delivered/.test(b.textContent); })[0].click();
-            return t.sleep(150).then(function () {
-              t.check('bulk Mark delivered: only the held one is sent', sent.length === before + 1 && sent[sent.length - 1].id === 'L1' && sent[sent.length - 1].type === undefined, sent.slice(before));
-              var bar2 = document.getElementById('wa-stealth-selbar'), l2 = bar2 ? [].map.call(bar2.querySelectorAll('button'), function (b) { return b.textContent; }) : [];
-              t.check('bar updates: delivered gone, read still offered', l2.join('|') === 'Mark read (2)', l2);
-              var chatReadBefore = window.__real ? window.__real.chatRead : 0, b0 = sent.length;
-              [].filter.call(bar2.querySelectorAll('button'), function (b) { return /Mark read/.test(b.textContent); })[0].click();
-              return t.sleep(250).then(function () {
-                var reads = sent.slice(b0);
-                t.check('bulk Mark read: exact receipt for the message WAS has a receipt for', reads.length === 1 && reads[0].id === 'L1' && reads[0].type === 'read', reads);
-                if (window.__real) t.check('bulk Mark read: WhatsApp marks the chat read up to the other one (hook let it through once)', window.__real.chatRead === chatReadBefore + 1 && (window.__real.markRead || []).slice(-1)[0] === 'false_' + J.a + '_NOTPL', window.__real);
-                var cr = window.__real ? window.__real.chatRead : 0;
-                var seenRef = st.hookRefs.filter(function (h) { return h.path === 'WA.chatRead' && h.name === 'markChatRead'; })[0];
-                if (seenRef) { var bl = st.blocked; seenRef.obj.markChatRead({}); t.check('hooks block again right after', st.blocked === bl + 1 && (!window.__real || window.__real.chatRead === cr)); st.blocked = bl; }
-                fn.decorate(); return t.sleep(30);
-              });
+            t.check('bulk bar offers Mark read only (no Mark delivered)', bar && labels.join('|') === 'Mark read (2)', labels);
+            var b0 = sent.length, chatReadBefore = window.__real ? window.__real.chatRead : 0;
+            [].filter.call(bar.querySelectorAll('button'), function (b) { return /Mark read/.test(b.textContent); })[0].click();
+            return t.sleep(250).then(function () {
+              var reads = sent.slice(b0);
+              t.check('bulk Mark read: exact receipt for the one with a template (U1)', reads.length === 1 && reads[0].id === 'U1' && reads[0].type === 'read', reads);
+              if (window.__real) t.check('bulk Mark read: WhatsApp marks the chat read up to the other (U2), hook let it through once', window.__real.chatRead === chatReadBefore + 1, window.__real.chatRead);
+              fn.decorate(); return t.sleep(30);
             }).then(function () {
-              t.check('\u2713 disappears once every receipt is sent', !nB.querySelector('[data-was="\u2713"]') && !nD.querySelector('[data-was="\u2713"]'));
+              t.check('\u2713 disappears once read is sent', !nU1.querySelector('[data-was="\u2713"]') && !nU2.querySelector('[data-was="\u2713"]'));
               t.check('bar shows all sent', /all receipts already sent/.test((document.getElementById('wa-stealth-selbar') || {}).textContent || ''));
-              // played: voice note model, no receipt on hand -> WhatsApp's markPlayed, let through once
               var store = window.WPP && window.WPP.whatsapp && window.WPP.whatsapp.MsgStore, arr = store && (store.models || (store.getModelsArray && store.getModelsArray()));
               if (!arr || !Array.isArray(arr) || !window.__real) { t.note('played check needs the test mock'); return; }
-              var full = 'false_' + J.a + '_PTT1';
-              var model = { id: { id: 'PTT1', _serialized: full, fromMe: false, remote: { _serialized: J.a } }, type: 'ptt', t: 1 };
-              arr.push(model);
-              mk('PTT1', false);
+              var full = 'false_' + J.a + '_PTT1', model = { id: { id: 'PTT1', _serialized: full, fromMe: false, remote: { _serialized: J.a } }, type: 'ptt', t: 1 };
+              arr.push(model); mk('PTT1', false);
               return t.sleep(70).then(function () {
                 var av = fn.rcptAvail('PTT1');
                 t.check('voice note: Mark played offered', av && av.played, av);
                 var p0 = window.__real.played;
                 return fn.bulkPlayed([av]).then(function (r) {
-                  t.check('Mark played via WhatsApp (hook let it through once)', r.ok === 1 && window.__real.played === p0 + 1, { r: r, real: window.__real.played });
-                  var a2 = fn.rcptAvail('PTT1');
-                  t.check('after Mark played: not offered again', a2 && !a2.played);
+                  t.check('Mark played via WhatsApp (hook let it through once)', r.ok === 1 && window.__real.played === p0 + 1, { r: r, played: window.__real.played });
+                  t.check('after Mark played: not offered again', (function () { var a2 = fn.rcptAvail('PTT1'); return a2 && !a2.played; })());
                   arr.splice(arr.indexOf(model), 1);
                 });
               });
@@ -744,6 +758,13 @@
           return fn.recordMessage(dm).then(function () { return fn.recordRevoke({ refId: rid(J.d, 'DEL1') }); }).then(function () { return t.waitFor(function () { return fn.mediaStored(rid(J.d, 'DEL1')); }, 2000); });
         }).then(function (ok) {
           t.check('deleted message: media rescued with the saved keys', ok);
+          var calls = 0; fn.setMediaFetcher(function () { calls++; return Promise.resolve({ ok: true, status: 200, arrayBuffer: function () { return Promise.resolve(encBytes.buffer.slice(0)); } }); });
+          var c = { overrides: {} }; c.overrides[J.c] = { capture: { voice: false } }; kit.config = c;
+          var dx = { id: { _serialized: rid(J.c, 'DEL2'), fromMe: false, remote: { _serialized: J.c } }, type: 'ptt', t: 1, mimetype: 'audio/ogg', directPath: '/d2', mediaKey: key, filehash: fh };
+          return fn.recordMessage(dx).then(function () { return fn.idb.put({ id: rid(J.c, 'DEL2'), chatId: J.c, type: 'ptt', text: '', ts: 1, seenAt: 'x', versions: [], media: fn.mediaKeysOf(dx) }); })
+            .then(function () { return fn.recordRevoke({ refId: rid(J.c, 'DEL2') }); }).then(function () { return t.sleep(250); })
+            .then(function () { t.check('rescue skipped (no download) when capture rules exclude it', calls === 0 && !fn.mediaStored(rid(J.c, 'DEL2')), calls); kit.config = null; return fn.idb.del(rid(J.c, 'DEL2')); }).then(function () { return true; });
+        }).then(function (ok) {
           return fn.idb.get('media:' + rid(J.d, 'DEL1')).then(function (m) { t.check('rescued copy marked as rescued', m && m.source === 'rescued', m && m.source); });
         }).then(function () {
           // WhatsApp's cache first, no network
@@ -793,12 +814,10 @@
           t.check('General shows stealth, badge, debug, export option', ['Stealth on', 'Show the', 'Debug mode', 'HTML exports: embed'].every(function (k) { return labels.some(function (l) { return l.indexOf(k) > -1; }); }), labels.slice(0, 8));
           t.check('General shows in-chat buttons (3) and the play guard', /In-chat buttons/.test(txt) && ['Listen (voice notes)', 'View / Download (media)', 'History (edited / deleted)'].every(function (k) { return txt.indexOf(k) > -1; }) && /Ask before WhatsApp/.test(txt));
           t.check('General shows history filters and snippets', /History filters: Show:/.test(txt) && /Debug JS snippets:/.test(txt));
-          t.check('General shows the receipts button switch and media capture', /\u2713 Receipts \(mark delivered \/ read \/ played\)/.test(txt) && /Media capture/.test(txt) && /Rescue media of deleted messages/.test(txt) && /Receipt filter:/.test(txt));
-          t.check('Global defaults: hide delivered receipts', /Hide delivered receipts while stealth is on/.test(txt));
+          t.check('General shows the receipts button switch and media capture', /\u2713 Receipts \(mark read \/ played\)/.test(txt) && /Media capture/.test(txt) && /Rescue media of deleted messages/.test(txt) && /Receipt filter:/.test(txt));
           var msel = t.qa('select', box).filter(function (s) { return [].some.call(s.options, function (o) { return o.value === 'all'; }); })[0];
           t.set(msel, 'all'); t.check('media capture choice saved', kit.prefs.autoMedia === 'all');
-          var hd = t.qa('input[type=checkbox]', box).filter(function (c) { return /Hide delivered receipts/.test(c.parentElement.textContent); })[0];
-          hd.click(); t.check('hide delivered (global) saved to rules', kit.config.global.hideDelivered === true);
+          t.check('Global defaults no longer offers hide-delivered', !/Hide delivered receipts/.test(txt));
           var stealth = t.qa('input[type=checkbox]', box).filter(function (c) { return /Stealth on/.test(c.parentElement.textContent); })[0];
           t.check('stealth checkbox reflects live state', stealth && stealth.checked === kit.state.on);
           var emb = t.qa('input[type=checkbox]', box).filter(function (c) { return /HTML exports: embed/.test(c.parentElement.textContent); })[0];
@@ -818,7 +837,6 @@
           return t.sleep(300).then(function () {
             t.check('advanced edit applies live (sandboxed)', kit.prefs.logMax === 120 && kit.tunables.LOG_MAX === 120, { prefs: kit.prefs.logMax, live: kit.tunables.LOG_MAX });
           t.check('kind editor writes status rules', kit.config.kinds.status.ignored === true && kit.config.kinds.status.disabled === true, kit.config.kinds.status);
-            t.check('kind editor has a delivered receipts rule', /Delivered receipts \(while stealth is on\)/.test(card.textContent));
             t.check('kind card summary updates', /record nothing/.test(cards[0].nextElementSibling.textContent));
             var sel = t.qa('select', box).filter(function (s) { return [].some.call(s.options, function (o) { return o.value === 'status'; }); })[0];
             t.set(sel, 'status'); var inp = sel.nextElementSibling; inp.value = '+1 000-000-0003'; inp.nextElementSibling.click();
@@ -851,5 +869,5 @@
     };
     return SUITES.map(function (s) { var x = suites[s[0]]; return { id: s[0], name: s[1], live: !!x.live, run: x.run }; });
   }
-  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.16.0', suiteNames: SUITES, create: create };
+  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.17.0', suiteNames: SUITES, create: create };
 })();
