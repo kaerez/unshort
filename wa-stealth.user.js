@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.17.0
+// @version      6.18.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -84,7 +84,7 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.17.0';
+  var VERSION = '6.18.0';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -141,7 +141,7 @@
   })();
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'ptv', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], hookRefs: [], blocked: 0, presenceBlocked: 0, testing: false, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 }, stanzaSend: null, pendingRead: null, playedMod: null, lru: null, blobCache: null };
-  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, #wa-stealth-menu, #wa-stealth-selbar, [data-was-bar], [data-was-hdr], [data-was-stdl], [data-was-strules]';
+  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, #wa-stealth-menu, #wa-stealth-selbar, #wa-stealth-styled, [data-was-bar], [data-was-sty], [data-was-hdr], [data-was-stdl], [data-was-strules]';
   function noop() {}
   function nowISO() { return new Date().toISOString(); }
   function fmt(ts) { var d = new Date(ts); return isNaN(d) ? String(ts) : d.toLocaleString('en-GB', { hour12: false }); }
@@ -853,7 +853,7 @@
       var orig = obj[name], isPres = path.indexOf('PRES.') === 0;
       var block = gate || function () { return state.on; };
       var wrapped = function () {
-        if (block() && (isPres || !(hookAllowUntil > Date.now()))) {
+        if (block() && (isPres || !(hookAllowUntil > Date.now())) && (isPres || !isSelfTarget(arguments[0]))) {
           if (isPres) { state.presenceBlocked++; if (state.presenceBlocked < 20 || state.presenceBlocked % 50 === 0) log('presence blocked', path + '.' + name, '(#' + state.presenceBlocked + ')'); }
           else { state.blocked++; log('blocked', path + '.' + name); }
           return Promise.resolve({ unreadCount: 0, wid: arguments[0] });
@@ -921,7 +921,32 @@
   //    when it is in the background: the server counts the message as received (so it is not resent), but the sender's app
   //    shows no double tick. Your phone and other linked devices still send their own delivery receipts.
   // A copy of each real delivery receipt is kept in memory as a template, so Mark read / played can send the exact receipt later.
-  var rcpt = { seen: 0, byType: {}, rewritten: { read: 0, played: 0, delivery: 0 }, sentOwn: 0, ownFailed: 0, lastError: '' };
+  var rcpt = { seen: 0, byType: {}, rewritten: { read: 0, played: 0, delivery: 0 }, sentOwn: 0, ownFailed: 0, lastError: '', selfPassed: 0 };
+  // Your own chat ("Message yourself"): receipts there only reach your own devices, so stealth never touches it.
+  // Both forms of your id count (phone number and LID); cached for a minute.
+  var meCache = { at: 0, ids: [] };
+  function meIds() {
+    if (meCache.ids.length && Date.now() - meCache.at < 60000) return meCache.ids;
+    var out = [], W = window.WPP;
+    try { if (W && W.conn && typeof W.conn.getMyUserId === 'function') { var a = waJid(serialize(W.conn.getMyUserId())); if (a) out.push(a); } } catch (e) {}
+    try { if (W && W.conn && typeof W.conn.getMyUserLid === 'function') { var b = waJid(serialize(W.conn.getMyUserLid())); if (b && out.indexOf(b) < 0) out.push(b); } } catch (e) {}
+    if (out.length) meCache = { at: Date.now(), ids: out };
+    return out;
+  }
+  function isMeJid(j) { j = waJid(j); return !!j && meIds().indexOf(j) > -1; }
+  // The chat a hooked WhatsApp call is about: a chat, a message, a message key, a wid or an id string.
+  function targetChatId(x) {
+    try {
+      if (Array.isArray(x)) x = x[0];
+      if (!x) return '';
+      if (typeof x === 'string') { var p = x.indexOf('_') > -1 ? parseId(x) : null; return p && p.chat ? p.chat : x; }
+      if (x.id && x.id.remote) return serialize(x.id.remote);
+      if (x.remote) return serialize(x.remote);
+      if (x.id) return serialize(x.id);
+      return serialize(x);
+    } catch (e) { return ''; }
+  }
+  function isSelfTarget(x) { var c = targetChatId(x); return !!c && isMeJid(c); }
   // Every outbound stanza, tallied by <tag>[:type]. `sends` counts content messages / call offers (things a contact receives),
   // so you can confirm nothing leaves while you're idle. `recent` keeps the last few for forensics.
   var outbound = { total: 0, byTag: {}, sends: 0, recent: [] };
@@ -1009,6 +1034,7 @@
     rcpt.seen++; rcpt.byType[tk] = (rcpt.byType[tk] || 0) + 1;
     if (type && type !== 'read' && type !== 'played') return node; // inactive, read-self, played-self, sender, retry...
     if (!type) { ids.forEach(function (id) { rememberTpl(id, node, rec); }); return node; } // delivered always sent, kept only as a template for Mark read / played
+    if (isMeJid(attrStr(a.to)) && !attrStr(a.participant)) { rcpt.selfPassed++; ids.forEach(function (id) { markSent(id, type); }); return node; } // your own chat: only your devices see it
     var d = receiptDecision(type, { on: state.on, allowed: rcptAllowed(rec) });
     if (d === 'pass') { ids.forEach(function (id) { markSent(id, type); }); return node; }
     var na = Object.assign({}, a); na.type = 'inactive';
@@ -2550,7 +2576,12 @@
       if (msgIndex && msgIndex[bare]) return msgIndex[bare];
       if (!msgIndex || Date.now() - msgIndexAt > 50) { // on a miss, rebuild (at most every 50 ms within one pass)
         msgIndex = {}; msgIndexAt = Date.now();
-        (store.getModelsArray ? store.getModelsArray() : (store.models || [])).forEach(function (m) { if (m && m.id && m.id.id) msgIndex[m.id.id] = m; });
+        var arr = function (c) { return c ? (c.getModelsArray ? c.getModelsArray() : (c.models || [])) : []; };
+        var add = function (m) { var k = m && m.id && (m.id.id || bareId(serialize(m.id))); if (k && !msgIndex[k]) msgIndex[k] = m; };
+        arr(store).forEach(add);
+        // Statuses live in WhatsApp's status store (one entry per contact, each with its own message list), not always in MsgStore.
+        var sv = window.WPP.whatsapp.StatusV3Store;
+        if (sv) arr(sv).forEach(function (st) { arr(st && st.msgs).forEach(add); });
       }
       return msgIndex[bare] || null;
     } catch (e) { return null; }
@@ -2838,14 +2869,15 @@
   var CONFIG_FORMAT = 3; // 1 = pre-6.9 (status/channel as capture categories, separate ignore list); 2 = rules only; 3 = rules + every other setting
   // Preferences (settings key 'prefs'): switches and tunables that are not capture rules.
   var PREF_LIMITS = { logMax: [50, 5000, 400], sweepMinutes: [0, 1440, 60], rescanMax: [0, 50, 10], autorunDelaySec: [0, 600, 30] };
-  var CHAT_BUTTONS = ['listen', 'media', 'history', 'receipts'];
+  var CHAT_BUTTONS = ['listen', 'media', 'history', 'receipts', 'styled'];
   var AUTO_MEDIA = ['wa', 'all', 'off'];
-  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
+  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true, styled: true }, styledText: { preset: 1, opts: {}, heading: '' }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
   function normalizePrefs(v) {
     var p = defaultPrefs(); v = v && typeof v === 'object' ? v : {};
     ['exportEmbed', 'stealthOn', 'badge', 'guardNativePlay', 'rescueDeleted'].forEach(function (k) { if (typeof v[k] === 'boolean') p[k] = v[k]; });
     if (v.chatButtons && typeof v.chatButtons === 'object') CHAT_BUTTONS.forEach(function (k) { if (typeof v.chatButtons[k] === 'boolean') p.chatButtons[k] = v.chatButtons[k]; });
     if (AUTO_MEDIA.indexOf(v.autoMedia) > -1) p.autoMedia = v.autoMedia;
+    p.styledText = normalizeStyled(v.styledText);
     Object.keys(PREF_LIMITS).forEach(function (k) { var L = PREF_LIMITS[k], n = Math.round(+v[k]); if (v[k] != null && v[k] !== '' && isFinite(n)) p[k] = Math.max(L[0], Math.min(L[1], n)); });
     return p;
   }
@@ -2872,6 +2904,7 @@
         exportEmbed: prefs.exportEmbed !== false,
         stealthOn: state.on, badge: state.badge, guardNativePlay: prefs.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons),
         media: { auto: prefs.autoMedia, rescueDeleted: prefs.rescueDeleted },
+        styledText: normalizeStyled(prefs.styledText),
         advanced: { logMax: prefs.logMax, sweepMinutes: prefs.sweepMinutes, rescanMax: prefs.rescanMax, autorunDelaySec: prefs.autorunDelaySec },
         snippets: ((r && r.v) || []).map(function (x) { return { name: x.name, code: x.code, autorun: !!x.autorun, updatedAt: x.updatedAt }; })
       };
@@ -2894,6 +2927,7 @@
     if (typeof st.exportEmbed === 'boolean') prefs.exportEmbed = st.exportEmbed;
     if (typeof st.guardNativePlay === 'boolean' || (st.chatButtons && typeof st.chatButtons === 'object')) { prefs = normalizePrefs(Object.assign({}, prefs, { guardNativePlay: st.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons, st.chatButtons || {}) })); scheduleDecorate(); }
     if (st.media && typeof st.media === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { autoMedia: st.media.auto, rescueDeleted: st.media.rescueDeleted }));
+    if (st.styledText && typeof st.styledText === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { styledText: st.styledText }));
     if (st.advanced && typeof st.advanced === 'object') { prefs = normalizePrefs(Object.assign({}, prefs, st.advanced)); applyPrefs(); }
     jobs.push(savePrefs());
     if (typeof st.stealthOn === 'boolean' && st.stealthOn !== state.on) { setStealth(st.stealthOn); out.stealthChanged = st.stealthOn ? 'on' : 'off'; }
@@ -3105,16 +3139,16 @@
     };
     gs.appendChild(chk('Stealth on (block read / seen / played receipts; ghost and typing rules apply)', state.on, 'Remembered across reloads. While off, WAS reminds you at every page load.', function (v) { setStealth(v); toast(v ? 'Stealth on' : 'Stealth OFF \u2014 receipts will be sent'); }));
     gs.appendChild(chk('Show the \uD83D\uDE0E badge', state.badge, 'Remembered. Double-clicking the badge also hides it. Ctrl+Alt+W always brings it back and opens WAS.', function (v) { setBadge(v); }));
-    var ib = document.createElement('div'); ib.style.cssText = 'margin:6px 0 2px;color:#d1d7db'; ib.textContent = 'In-chat buttons (next to messages in DMs, groups and channels):'; gs.appendChild(ib);
+    var ib = document.createElement('div'); ib.style.cssText = 'margin:6px 0 2px;color:#d1d7db'; ib.textContent = 'In-chat buttons (next to messages, and in the message bar):'; gs.appendChild(ib);
     var ibg = document.createElement('div'); ibg.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;margin:0 0 4px 22px';
-    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)']].forEach(function (p) {
+    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)'], ['styled', 'Stylized text (message bar, left of the mic)']].forEach(function (p) {
       var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
       var c = document.createElement('input'); c.type = 'checkbox'; c.checked = prefs.chatButtons[p[0]] !== false;
       c.onchange = function () { var o = Object.assign({}, prefs.chatButtons); o[p[0]] = c.checked; setPref('chatButtons', o).then(function () { toast('Saved'); }); };
       l.appendChild(c); l.appendChild(document.createTextNode(p[1])); ibg.appendChild(l);
     });
     gs.appendChild(ibg);
-    var ibh = document.createElement('div'); ibh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px 22px'; ibh.textContent = 'None of these is needed for stealth: WhatsApp\u2019s own player and viewer are covered by the receipt hooks and the receipt filter, and media WhatsApp downloads is saved automatically (Media capture below). Listen / View / Download open the saved copy, or fetch it if WhatsApp never downloaded it. \u2713 appears only on messages with a receipt still unsent; select several messages in WhatsApp to mark them in bulk.'; gs.appendChild(ibh);
+    var ibh = document.createElement('div'); ibh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px 22px'; ibh.textContent = 'None of these is needed for stealth: WhatsApp\u2019s own player and viewer are covered by the receipt hooks and the receipt filter, and media WhatsApp downloads is saved automatically (Media capture below). Listen / View / Download open the saved copy, or fetch it if WhatsApp never downloaded it. \u2713 appears only on messages with a receipt still unsent; select several messages in WhatsApp to mark them in bulk. Stylized text turns formatted text into an image and adds it to your draft; its last preset and options are remembered.'; gs.appendChild(ibh);
     gs.appendChild(chk('Ask before WhatsApp\u2019s own play button on voice notes when the \u201cplayed\u201d receipt isn\u2019t blocked', prefs.guardNativePlay !== false, 'Only kicks in while WAS is still loading or if a WhatsApp update broke the hook; otherwise WhatsApp\u2019s player is already covered.', function (v) { setPref('guardNativePlay', v).then(function () { toast('Saved'); }); }));
     gs.appendChild(renderMediaCapture(chk));
     gs.appendChild(chk('Debug mode (console, DOM inspector, JS runner, tests)', state.debug, null, function (v) { setDebug(v); }));
@@ -3318,7 +3352,7 @@
     });
     body.appendChild(ks);
     // Config IO
-    var ioSec = sec('Settings file', 'Export / import every setting on this page: rules (incl. delivered receipts), presence, theme, stealth switch, badge, in-chat buttons, play guard, media capture, debug mode, history filters, export option, advanced values and Debug JS snippets (imported with autorun off). Window positions are not included. Captured history is separate (Backup & reset).');
+    var ioSec = sec('Settings file', 'Export / import every setting on this page: rules, presence, theme, stealth switch, badge, in-chat buttons, stylized-text options, play guard, media capture, debug mode, history filters, export option, advanced values and Debug JS snippets (imported with autorun off). Window positions are not included. Captured history is separate (Backup & reset).');
     body.appendChild(ioSec);
     var io = document.createElement('div'); io.style.cssText = 'display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap';
     io.appendChild(btn('Export settings', function () { exportConfig(); }));
@@ -3431,9 +3465,9 @@
   }
 
   function addBtn(container, label, title, fn) {
+    if (!(container.dataset && container.dataset.wasAllowOwn) && isOwnMsg(container, container.getAttribute('data-id'))) return; // before any DOM change
     var bar = container.querySelector(':scope > [data-was-bar]') || placeButtons(container, container);
     if (bar.querySelector('[data-was="' + label + '"]')) return;
-    if (!(container.dataset && container.dataset.wasAllowOwn) && isOwnMsg(container, container.getAttribute('data-id'))) return;
     var b = document.createElement('button');
     b.textContent = label; b.title = title; b.setAttribute('data-was', label);
     b.style.cssText = 'font:10px system-ui;padding:2px 6px;border-radius:8px;border:0;background:#128c4a;color:#fff;cursor:pointer;opacity:.95;box-shadow:0 1px 2px rgba(0,0,0,.45);flex:none';
@@ -3447,6 +3481,636 @@
   var PLAY_SEL = 'button[aria-label*="play" i], [data-testid*="play" i]';
   var TEXT_SEL = '[data-testid="selectable-text"], .selectable-text';
   var DELETED_RE = /This message was deleted|You deleted this message/i;
+  // ---------- quoteImage(): supplied by Erez, included verbatim ----------
+/**
+ * Draws a stylized text image and returns it as a base64 PNG data URL.
+ * @param {string|string[]} LINES  Text rows (array, or one string with \n). Long rows wrap.
+ * @param {string} [NAME='You']
+ * @param {number|object} OPTIONS  One of:
+ *   1 or 2                       a preset as is
+ *   { preset: 1, radius: 12 }    a preset with specific changes
+ *   { bg: ..., text: ..., ... }  no preset: every option below must be given
+ *
+ *   Presets:  1 = green: wide box, 2 rows, small corners
+ *             2 = pink: narrow box, 3 rows, large corners, bigger name, darker text
+ *
+ *   Colors (any CSS color)                              preset 1   preset 2
+ *     bar, name     also 'green' | 'teal' | 'pink'        green      pink
+ *     bg                                                  #f6f5f4    #f5f5f5
+ *     text                                                #626262    #393939
+ *     codeBg        behind `code`                         black 5.5% black 5.5%
+ *     quoteBar      beside "> " quotes                    black 20%  black 20%
+ *
+ *   Sizes (CSS px; the PNG is this times scale)
+ *     maxWidth      widest box; short text is narrower    563        291
+ *     maxRows       then cut with "…"; Infinity = all     2          3
+ *     fontSize                                            13.6       13
+ *     lineHeight                                          20         18
+ *     nameSize                                            12.8       15
+ *     nameWeight                                          500        600
+ *     nameY         top of box to name baseline           20.5       26.33
+ *     textTop       top of box to first row               27         33.4
+ *     bottom        space under the last row              6.5        12.6
+ *     paddingLeft                                         12         16
+ *     paddingRight                                        12         8
+ *     radius                                              7.5        16
+ *     barWidth                                            4          4
+ *     scale         image pixels per CSS px               2          3
+ *     font          CSS font-family list
+ *
+ *   Shortcuts, each also counts as giving the options it replaces:
+ *     accent        bar + name
+ *     padding       paddingLeft + paddingRight
+ *     width         fixed box width, instead of maxWidth
+ *     height        fixed box height showing the rows that fit, instead of maxRows
+ *
+ *   With a preset, changing fontSize also scales lineHeight, and changing nameSize
+ *   also scales nameY and textTop, unless those are given too.
+ * @returns {string} "data:image/png;base64,..."
+ *
+ * Formatting in LINES: *bold* _italic_ ~strike~ `code` ```mono```, "- " or "* " bullets, "1. " numbers, "> " quotes
+ */
+function quoteImage(LINES, NAME = 'You', OPTIONS) {
+  const EMOJI = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"';
+  const PRESETS = {
+    1: { // green
+      bar: 'green', name: 'green', bg: '#f6f5f4', text: '#626262',
+      codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)',
+      maxWidth: 563, maxRows: 2, fontSize: 13.6, lineHeight: 20,
+      nameSize: 12.8, nameWeight: 500, nameY: 20.5, textTop: 27, bottom: 6.5,
+      paddingLeft: 12, paddingRight: 12, radius: 7.5, barWidth: 4, scale: 2,
+      font: `Roboto, "Segoe UI", "Helvetica Neue", Helvetica, Arial, ${EMOJI}, sans-serif`,
+    },
+    2: { // pink
+      bar: 'pink', name: 'pink', bg: '#f5f5f5', text: '#393939',
+      codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)',
+      maxWidth: 291, maxRows: 3, fontSize: 13, lineHeight: 18,
+      nameSize: 15, nameWeight: 600, nameY: 26.33, textTop: 33.4, bottom: 12.6,
+      paddingLeft: 16, paddingRight: 8, radius: 16, barWidth: 4, scale: 3,
+      font: `-apple-system, BlinkMacSystemFont, Inter, Roboto, "Helvetica Neue", Arial, ${EMOJI}, sans-serif`,
+    },
+  };
+  const ACCENTS = { green: '#1d8755', teal: '#028377', pink: '#d42966' };
+  const COLOR_KEYS = ['bar', 'name', 'bg', 'text', 'codeBg', 'quoteBar'];
+  const ALL_KEYS = Object.keys(PRESETS[1]);
+  const SHORTCUTS = {
+    accent: ['bar', 'name'], padding: ['paddingLeft', 'paddingRight'],
+    width: ['maxWidth'], height: ['maxRows'],
+  };
+
+  // ---- Options: given values, then shortcuts, then the preset ----
+  const { preset: presetId, ...given } = Object.fromEntries(
+    Object.entries(typeof OPTIONS === 'object' ? OPTIONS ?? {} : { preset: OPTIONS })
+      .filter(([, value]) => value != null));
+  if (presetId != null && !Object.hasOwn(PRESETS, presetId)) {
+    throw new Error(`Unknown preset "${presetId}". Use 1 or 2`);
+  }
+  const preset = PRESETS[presetId];
+
+  for (const [key, value] of Object.entries(given)) {
+    if (!ALL_KEYS.includes(key) && !Object.hasOwn(SHORTCUTS, key)) {
+      throw new Error(`Unknown option "${key}"`);
+    }
+    if (COLOR_KEYS.includes(key) || key === 'accent') {
+      const named = ['bar', 'name', 'accent'].includes(key) && Object.hasOwn(ACCENTS, value);
+      if (!named && !CSS.supports('color', value)) throw new Error(`Invalid color for ${key}: "${value}"`);
+    } else if (key === 'font') {
+      if (!CSS.supports('font-family', value)) throw new Error(`Invalid font: "${value}"`);
+    } else {
+      const zeroOk = /^(padding|radius|barWidth|bottom|nameY|textTop)/.test(key);
+      const ok = typeof value === 'number' && (zeroOk ? value >= 0 : value > 0) &&
+        (Number.isFinite(value) || key === 'maxRows');
+      if (!ok) throw new Error(`Invalid size for ${key}: ${value}`);
+    }
+  }
+
+  const cfg = { ...given };
+  for (const [shortcut, keys] of Object.entries(SHORTCUTS)) {
+    if (given[shortcut] == null) continue;
+    for (const key of keys) cfg[key] ??= shortcut === 'height' ? Infinity : given[shortcut];
+  }
+  if (preset) {
+    cfg.lineHeight ??= Math.round(
+      preset.lineHeight * (cfg.fontSize ?? preset.fontSize) / preset.fontSize);
+    const nameScale = (cfg.nameSize ?? preset.nameSize) / preset.nameSize;
+    cfg.nameY ??= preset.nameY * nameScale;
+    cfg.textTop ??= preset.textTop * nameScale;
+    for (const key of ALL_KEYS) cfg[key] ??= preset[key];
+  } else {
+    const missing = ALL_KEYS.filter((key) => cfg[key] == null);
+    if (missing.length) {
+      throw new Error(Object.keys(given).length
+        ? `Without a preset every option is required. Missing: ${missing.join(', ')}`
+        : 'Choose a preset (1 or 2), or give every option');
+    }
+  }
+
+  const color = Object.fromEntries(COLOR_KEYS.map((key) => {
+    const named = (key === 'bar' || key === 'name') && Object.hasOwn(ACCENTS, cfg[key]);
+    return [key, named ? ACCENTS[cfg[key]] : cfg[key]];
+  }));
+  const SCALE = cfg.scale, BAR = cfg.barWidth, RADIUS = cfg.radius;
+  const PAD_L = cfg.paddingLeft, PAD_R = cfg.paddingRight;
+  const TEXT_SIZE = cfg.fontSize, LINE_H = cfg.lineHeight;
+  const NAME_Y = cfg.nameY, TEXT_TOP = cfg.textTop, BOTTOM = cfg.bottom;
+  const MAX_W = cfg.width ?? cfg.maxWidth;
+  if (MAX_W < PAD_L + PAD_R + TEXT_SIZE) throw new Error(`Width ${MAX_W} is too small for the text`);
+  const rowsThatFit = cfg.height == null
+    ? Infinity : Math.floor((cfg.height - TEXT_TOP - BOTTOM) / LINE_H + 0.001);
+  const MAX_ROWS = Math.max(1, Math.floor(Math.min(cfg.maxRows, rowsThatFit)));
+
+  const SANS = cfg.font;
+  const MONO = `SFMono-Regular, Menlo, Consolas, "Liberation Mono", ${EMOJI}, monospace`;
+  const NAME_FONT = `${cfg.nameWeight} ${cfg.nameSize}px ${SANS}`;
+  const MAX_TEXT_W = MAX_W - PAD_L - PAD_R;
+
+  const fontOf = (s) =>
+    `${s.italic ? 'italic ' : ''}${s.bold ? 600 : 400} ${TEXT_SIZE}px ${s.mono ? MONO : SANS}`;
+
+  // Direction = first real letter (emoji, digits and punctuation are neutral)
+  const dirOf = (text) => {
+    const letter = text.match(/\p{L}/u)?.[0];
+    if (!letter) return null;
+    return /[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(letter) ? 'rtl' : 'ltr';
+  };
+
+  // User-visible characters, so emoji sequences are never cut in half
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const chars = (text) => [...segmenter.segment(text)].map((s) => s.segment);
+
+  // ---- 1. Formatting -> styled runs ----
+  // Markers count only at word edges and touching the text: 2*3*4 and a_b_c stay as typed
+  const pair = (m) =>
+    `(?<![\\p{L}\\p{N}${m}])${m}(?![\\s${m}])([^${m}\\n]*[^\\s${m}])${m}(?![\\p{L}\\p{N}${m}])`;
+  const MARKS = new RegExp(
+    '```([\\s\\S]+?)```|`([^`\\n]+)`|' + ['\\*', '_', '~'].map(pair).join('|'), 'gu');
+
+  const parse = (text, style = {}) => {
+    const runs = [];
+    let last = 0;
+    for (const m of text.matchAll(MARKS)) {
+      if (m.index > last) runs.push({ text: text.slice(last, m.index), style });
+      const [, block, code, bold, italic, strike] = m;
+      if (block) runs.push({ text: block.replace(/^\n|\n$/g, ''), style: { ...style, mono: true } });
+      else if (code) runs.push({ text: code, style: { ...style, mono: true, code: true } });
+      else if (bold) runs.push(...parse(bold, { ...style, bold: true }));
+      else if (italic) runs.push(...parse(italic, { ...style, italic: true }));
+      else runs.push(...parse(strike, { ...style, strike: true }));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) runs.push({ text: text.slice(last), style });
+    return runs;
+  };
+
+  // ---- 2. Runs -> paragraphs and characters ----
+  const paras = [{ runs: [] }];
+  for (const { text, style } of parse([LINES].flat().join('\n').replace(/\r\n?/g, '\n'))) {
+    text.split('\n').forEach((part, i) => {
+      if (i) paras.push({ runs: [] });
+      if (part) paras.at(-1).runs.push({ text: part, style });
+    });
+  }
+  for (const p of paras) {
+    const first = p.runs[0];
+    if (first && !first.style.mono) {
+      if (/^> /.test(first.text)) { p.quote = true; first.text = first.text.slice(2); }
+      first.text = first.text.replace(/^[-*] /, '• ');
+      p.marker = first.text.match(/^(?:•|\d+\.) /)?.[0];
+    }
+    p.dir = dirOf(p.runs.map((r) => r.text).join(''));
+  }
+  const fallbackDir = paras.find((p) => p.dir)?.dir ?? 'ltr';
+  const all = paras.flatMap((para) =>
+    para.runs.flatMap(({ text, style }) => chars(text).map((ch) => ({ ch, style, para }))),
+  ).slice(0, MAX_ROWS * 750); // far more than MAX_ROWS can show
+
+  // ---- 3. Let the browser do wrapping and bidi in a hidden element ----
+  const host = document.createElement('div');
+  host.style.cssText = 'all:initial;position:fixed;left:0;top:0;visibility:hidden;pointer-events:none';
+  const box = document.createElement('div');
+  box.style.cssText = `width:max-content;max-width:${MAX_TEXT_W}px;line-height:${LINE_H}px;` +
+    'white-space:pre-wrap;overflow-wrap:break-word;text-align:start';
+  host.attachShadow({ mode: 'open' }).append(box); // page CSS can't leak in
+  document.documentElement.append(host);
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const markerWidth = (marker) => {
+    ctx.font = fontOf({});
+    return ctx.measureText(marker).width;
+  };
+
+  const layout = (items) => {
+    box.replaceChildren();
+    const nodes = [];
+    const shown = paras.slice(0, items.length ? paras.indexOf(items.at(-1).para) + 1 : 1);
+    if (items.length === all.length) shown.push(...paras.slice(shown.length));
+    let n = 0;
+    for (const para of shown) {
+      const indent = para.marker ? markerWidth(para.marker) : 0; // wrapped rows align with the text
+      const div = document.createElement('div');
+      div.dir = para.dir ?? fallbackDir;
+      div.style.cssText = `min-height:${LINE_H}px;font:${fontOf({})};line-height:${LINE_H}px;` +
+        `padding-inline-start:${(para.quote ? 9 : 0) + indent}px;text-indent:${-indent}px`;
+      while (n < items.length && items[n].para === para) {
+        const { style } = items[n];
+        const span = document.createElement('span');
+        span.style.font = fontOf(style);
+        span.style.lineHeight = `${LINE_H}px`;
+        span.style.verticalAlign = 'top'; // mixed fonts must not alter the row height
+        const node = document.createTextNode('');
+        let text = '';
+        for (; n < items.length && items[n].para === para && items[n].style === style; n++) {
+          nodes.push([node, text.length, (text += items[n].ch).length]);
+        }
+        node.data = text;
+        span.append(node);
+        div.append(span);
+      }
+      box.append(div);
+    }
+    const base = box.getBoundingClientRect();
+    const range = document.createRange();
+    const glyphs = items.map((item, i) => {
+      const [node, from, to] = nodes[i];
+      range.setStart(node, from);
+      range.setEnd(node, to);
+      const r = range.getBoundingClientRect();
+      return {
+        ...item, left: r.left - base.left, right: r.right - base.left, width: r.width,
+        row: Math.floor(((r.top + r.bottom) / 2 - base.top) / LINE_H),
+      };
+    });
+    return { glyphs, width: base.width, rows: Math.round(base.height / LINE_H) };
+  };
+
+  let view, rows;
+  try {
+    view = layout(all);
+    rows = Math.min(view.rows, MAX_ROWS);
+    if (view.rows > MAX_ROWS) {
+      const { width } = view;
+      let end = view.glyphs.findLastIndex((g) => g.row < MAX_ROWS) + 1;
+      do {
+        const kept = all.slice(0, end);
+        while (kept.length > 1 && /^\s+$/.test(kept.at(-1).ch)) kept.pop();
+        const { style, para } = kept.at(-1) ?? { style: {}, para: paras[0] };
+        view = layout([...kept, { ch: '…', style, para }]);
+      } while (view.rows > MAX_ROWS && --end > 0);
+      if (width >= MAX_TEXT_W - 1) view.width = Math.max(view.width, width);
+    }
+  } finally {
+    host.remove();
+  }
+
+  // ---- 4. Draw ----
+  ctx.font = NAME_FONT;
+  let name = NAME;
+  for (let c = chars(NAME); c.length && ctx.measureText(name).width > MAX_TEXT_W;) {
+    c.pop();
+    name = c.join('').trimEnd() + '…';
+  }
+
+  const contentW = cfg.width != null ? MAX_TEXT_W : Math.min(MAX_TEXT_W, Math.ceil(Math.max(view.width, ctx.measureText(name).width)));
+  const W = contentW + PAD_L + PAD_R;
+  const H = cfg.height ?? TEXT_TOP + rows * LINE_H + BOTTOM;
+  canvas.width = Math.round(W * SCALE); // resets the context, so styles are set after this
+  canvas.height = Math.round(H * SCALE);
+  ctx.scale(SCALE, SCALE);
+
+  ctx.beginPath();
+  ctx.roundRect(0, 0, W, H, RADIUS);
+  ctx.clip();
+  ctx.fillStyle = color.bg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = color.bar;
+  ctx.fillRect(0, 0, BAR, H);
+
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = color.name;
+  ctx.font = NAME_FONT;
+  ctx.textAlign = 'left';
+  ctx.direction = dirOf(name) ?? 'ltr';
+  ctx.fillText(name, PAD_L, NAME_Y);
+
+  // Join neighbouring characters with the same row, style and direction, so
+  // kerning and Arabic letter joining survive
+  const near = (a, b) => Math.abs(a - b) < 0.6;
+  const groups = [];
+  for (const g of view.glyphs) {
+    if (!g.width || g.row >= MAX_ROWS) continue;
+    const cur = groups.at(-1);
+    if (cur && cur.row === g.row && cur.style === g.style && cur.para === g.para) {
+      if (cur.dir !== 'rtl' && near(g.left, cur.right)) {
+        cur.text += g.ch; cur.right = g.right; cur.dir = 'ltr';
+        continue;
+      }
+      if (cur.dir !== 'ltr' && near(g.right, cur.left)) {
+        cur.text += g.ch; cur.left = g.left; cur.dir = 'rtl';
+        continue;
+      }
+    }
+    groups.push({ text: g.ch, row: g.row, style: g.style, para: g.para, left: g.left, right: g.right });
+  }
+
+  // Right-to-left rows hug the right edge even when the name is the widest part
+  const shift = contentW - view.width;
+  const isRtl = (para) => (para.dir ?? fallbackDir) === 'rtl';
+  const xOf = (g) => PAD_L + g.left + (isRtl(g.para) ? shift : 0);
+  const quoteRows = new Map();
+  ctx.fillStyle = color.codeBg; // one background per code span and row, behind the text
+  const pills = [];
+  for (const g of groups.filter((g) => g.style.code)) {
+    const cur = pills.at(-1);
+    if (cur && cur.row === g.row && cur.style === g.style) {
+      cur.left = Math.min(cur.left, g.left);
+      cur.right = Math.max(cur.right, g.right);
+    } else pills.push({ ...g });
+  }
+  for (const p of pills) {
+    ctx.beginPath();
+    ctx.roundRect(xOf(p) - 2, TEXT_TOP + 1.5 + p.row * LINE_H, p.right - p.left + 4, LINE_H - 3, 3);
+    ctx.fill();
+  }
+  for (const g of groups) {
+    const { text, row, style, para, left, right, dir } = g;
+    const x = xOf(g);
+    const y = TEXT_TOP + (row + 0.5) * LINE_H + TEXT_SIZE * 4.5 / 13.6; // baseline
+    ctx.fillStyle = color.text;
+    ctx.font = fontOf(style);
+    ctx.direction = dir ?? para.dir ?? fallbackDir;
+    ctx.fillText(text, x, y);
+    if (style.strike) ctx.fillRect(x, y - TEXT_SIZE * 0.35, right - left, TEXT_SIZE / 13.6);
+    if (para.quote) quoteRows.set(row, para);
+  }
+  ctx.fillStyle = color.quoteBar;
+  for (const [row, para] of quoteRows) {
+    ctx.fillRect(isRtl(para) ? W - PAD_R - 3 : PAD_L, TEXT_TOP + row * LINE_H, 3, LINE_H);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+  // ---------- Stylized text: a button left of the mic that drafts an image made by quoteImage() ----------
+  // The image goes into WhatsApp's own image editor (as a pasted picture), so you can add a caption and send it
+  // yourself. Nothing is sent by WAS.
+  var STY_COLORS = ['accent', 'bar', 'name', 'bg', 'text', 'codeBg', 'quoteBar'];
+  var STY_FIELDS = [
+    // [key, label, group]
+    ['accent', 'accent (bar + name)', 'Colors'], ['bar', 'bar', 'Colors'], ['name', 'name', 'Colors'], ['bg', 'background', 'Colors'],
+    ['text', 'text', 'Colors'], ['codeBg', '`code` background', 'Colors'], ['quoteBar', '> quote bar', 'Colors'],
+    ['maxWidth', 'max width', 'Sizes (CSS px)'], ['width', 'fixed width', 'Sizes (CSS px)'], ['maxRows', 'max rows (Infinity = all)', 'Sizes (CSS px)'],
+    ['height', 'fixed height', 'Sizes (CSS px)'], ['fontSize', 'font size', 'Sizes (CSS px)'], ['lineHeight', 'line height', 'Sizes (CSS px)'],
+    ['nameSize', 'name size', 'Sizes (CSS px)'], ['nameWeight', 'name weight', 'Sizes (CSS px)'], ['nameY', 'name baseline', 'Sizes (CSS px)'],
+    ['textTop', 'first row top', 'Sizes (CSS px)'], ['bottom', 'space under text', 'Sizes (CSS px)'], ['padding', 'padding (both)', 'Sizes (CSS px)'],
+    ['paddingLeft', 'padding left', 'Sizes (CSS px)'], ['paddingRight', 'padding right', 'Sizes (CSS px)'], ['radius', 'corner radius', 'Sizes (CSS px)'],
+    ['barWidth', 'bar width', 'Sizes (CSS px)'], ['scale', 'scale (image px per CSS px)', 'Sizes (CSS px)'], ['font', 'font family', 'Font']
+  ];
+  var STY_KEYS = STY_FIELDS.map(function (f) { return f[0]; });
+  var STY_SHORTCUTS = ['accent', 'padding', 'width', 'height'];
+  // Shown as placeholders and used by "Fill from preset" (the same values quoteImage() uses).
+  var STY_PRESETS = {
+    1: { bar: 'green', name: 'green', bg: '#f6f5f4', text: '#626262', codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)', maxWidth: '563', maxRows: '2', fontSize: '13.6', lineHeight: '20',
+      nameSize: '12.8', nameWeight: '500', nameY: '20.5', textTop: '27', bottom: '6.5', paddingLeft: '12', paddingRight: '12', radius: '7.5', barWidth: '4', scale: '2',
+      font: 'Roboto, "Segoe UI", "Helvetica Neue", Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif' },
+    2: { bar: 'pink', name: 'pink', bg: '#f5f5f5', text: '#393939', codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)', maxWidth: '291', maxRows: '3', fontSize: '13', lineHeight: '18',
+      nameSize: '15', nameWeight: '600', nameY: '26.33', textTop: '33.4', bottom: '12.6', paddingLeft: '16', paddingRight: '8', radius: '16', barWidth: '4', scale: '3',
+      font: '-apple-system, BlinkMacSystemFont, Inter, Roboto, "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif' }
+  };
+  function styParse(k, v) {
+    if (STY_COLORS.indexOf(k) > -1 || k === 'font') return v;
+    if (/^(infinity|inf|all|\u221e)$/i.test(v)) return Infinity;
+    var n = Number(v);
+    return v !== '' && !isNaN(n) ? n : v; // anything else stays text, so quoteImage() names the bad field
+  }
+  // OPTIONS for quoteImage(): a preset number plus overrides, or (preset 0 = none) every option given.
+  function styOptions(preset, opts) {
+    var o = {};
+    Object.keys(opts || {}).forEach(function (k) { if (STY_KEYS.indexOf(k) < 0) return; var v = String(opts[k] == null ? '' : opts[k]).trim(); if (v !== '') o[k] = styParse(k, v); });
+    if (preset === 1 || preset === 2) o.preset = preset;
+    return o;
+  }
+  // Heading is optional: empty -> undefined, so quoteImage() uses its default name.
+  function styRender(text, heading, preset, opts) {
+    var h = String(heading == null ? '' : heading).trim();
+    return quoteImage(String(text == null ? '' : text), h ? h : undefined, styOptions(preset, opts));
+  }
+  function normalizeStyled(v) {
+    var o = { preset: 1, opts: {}, heading: '' };
+    if (!v || typeof v !== 'object') return o;
+    if (v.preset === 0 || v.preset === 1 || v.preset === 2) o.preset = v.preset;
+    if (typeof v.heading === 'string') o.heading = v.heading.slice(0, 200);
+    if (v.opts && typeof v.opts === 'object') STY_KEYS.forEach(function (k) { if (v.opts[k] != null && String(v.opts[k]).trim() !== '') o.opts[k] = String(v.opts[k]).slice(0, 300); });
+    return o;
+  }
+
+  // ----- the composer button -----
+  var STY_MIC_SEL = '[data-icon="ptt"], [data-icon="mic-outlined"], [data-icon="wds-ic-mic"], [data-icon="ic-mic"], [data-icon="audio-record"], button[aria-label="Voice message"], [role="button"][aria-label="Voice message"], ' +
+    '[data-icon="send"], [data-icon="wds-ic-send-filled"], [data-icon="send-light"], button[aria-label="Send"], [role="button"][aria-label="Send"]';
+  function composerParts() {
+    var foot = document.querySelector('#main footer');
+    if (!foot) return null;
+    var inputs = [].filter.call(foot.querySelectorAll('div[contenteditable="true"]'), function (x) { return !isOurs(x); });
+    var input = inputs.filter(function (x) { return x.getAttribute('data-tab') === '10' || x.getAttribute('role') === 'textbox'; })[0] || inputs[0];
+    var micIcon = [].filter.call(foot.querySelectorAll(STY_MIC_SEL), function (x) { return !isOurs(x); })[0];
+    if (!input || !micIcon) return null;
+    var mic = micIcon.closest('button, [role="button"]') || micIcon;
+    if (mic.contains(input)) return null;
+    var row = mic.parentElement;
+    while (row && !row.contains(input)) row = row.parentElement;
+    if (!row || !foot.contains(row)) return null;
+    var cellOf = function (el) { while (el && el.parentElement !== row) el = el.parentElement; return el; };
+    var inputCell = cellOf(input), micCell = cellOf(mic);
+    if (!inputCell || !micCell || inputCell === micCell) return null;
+    return { foot: foot, input: input, mic: mic, row: row, inputCell: inputCell, micCell: micCell };
+  }
+  var STY_ICON = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" style="display:block">' +
+    '<rect x="3" y="5" width="18" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
+    '<rect x="3" y="5" width="3.2" height="14" rx="1.4" fill="currentColor"/>' +
+    '<path d="M9.5 10h7.5M9.5 14h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  function makeStyledBtn() {
+    var b = document.createElement('button');
+    b.type = 'button'; b.setAttribute('data-was-sty', '1'); b.title = 'Stylized text (WAS): make an image of formatted text and add it to your draft';
+    b.setAttribute('aria-label', 'Stylized text');
+    b.innerHTML = STY_ICON;
+    b.style.cssText = 'flex:none;display:flex;align-items:center;justify-content:center;width:40px;height:40px;margin:0 2px;padding:0;border:0;border-radius:50%;background:transparent;cursor:pointer;color:#8696a0;align-self:center';
+    b.onmouseenter = function () { b.style.background = 'rgba(134,150,160,.15)'; };
+    b.onmouseleave = function () { b.style.background = 'transparent'; };
+    b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); showStyledText(); });
+    return b;
+  }
+  // Sits right after the message box, so it is left of the mic and of every other icon on that side: icons WhatsApp
+  // adds later between the box and the mic push it further left instead of being covered.
+  function ensureStyledBtn() {
+    var all = [].slice.call(document.querySelectorAll('[data-was-sty]'));
+    if (prefs.chatButtons && prefs.chatButtons.styled === false) { all.forEach(function (b) { b.remove(); }); return; }
+    var p = composerParts();
+    if (!p) return;
+    var btn = all.filter(function (b) { return b.parentElement === p.row; })[0];
+    all.forEach(function (b) { if (b !== btn) b.remove(); });
+    if (!btn) btn = makeStyledBtn();
+    if (btn.parentElement !== p.row || btn.previousElementSibling !== p.inputCell) p.row.insertBefore(btn, p.inputCell.nextSibling === btn ? btn.nextSibling : p.inputCell.nextSibling);
+    try { var c = getComputedStyle(p.mic).color; if (c && c !== 'rgba(0, 0, 0, 0)') btn.style.color = c; } catch (e) {}
+  }
+
+  // ----- putting the image into the draft -----
+  function captionBoxes() { return [].filter.call(document.querySelectorAll('div[contenteditable="true"]'), function (x) { return !isOurs(x) && !x.closest('#main footer'); }); }
+  function copyImage(blob) {
+    try {
+      if (!navigator.clipboard || typeof ClipboardItem !== 'function') return Promise.reject(new Error('clipboard unavailable'));
+      return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    } catch (e) { return Promise.reject(e); }
+  }
+  // Pastes the PNG into the message box, which opens WhatsApp's image editor (caption + send). Resolves 'editor'
+  // when the editor's caption box shows up, else copies the image so you can paste it with Ctrl+V.
+  function insertImageIntoDraft(blob) {
+    var p = composerParts();
+    if (!p) return Promise.reject(new Error('Open a chat first'));
+    var before = captionBoxes();
+    var file;
+    try { file = new File([blob], 'stylized-' + Date.now() + '.png', { type: 'image/png' }); } catch (e) { return Promise.reject(e); }
+    try {
+      var dt = new DataTransfer(); dt.items.add(file);
+      p.input.focus();
+      p.input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    } catch (e) { logW('paste into the message box failed', e && e.message); }
+    var t0 = Date.now();
+    return new Promise(function (res) {
+      (function poll() {
+        var now = captionBoxes();
+        if (now.some(function (x) { return before.indexOf(x) < 0; })) return res('editor');
+        if (Date.now() - t0 > 2000) return res('unknown');
+        setTimeout(poll, 120);
+      })();
+    }).then(function (how) {
+      if (how === 'editor') return how;
+      return copyImage(blob).then(function () { return 'copied'; }, function () { return 'unknown'; });
+    });
+  }
+
+  // ----- the dialog -----
+  function showStyledText() {
+    var cfg = normalizeStyled(prefs.styledText);
+    var box = document.createElement('div'); box.className = 'was-root';
+    box.style.cssText = 'background:#0b141a;color:#e9edef;width:620px;max-width:95vw;max-height:92vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+    box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDE0E</span><b style="flex:1">Stylized text</b></div>' +
+      '<div id="was-sty-body" style="padding:12px;display:flex;flex-direction:column;gap:8px"></div>';
+    var body = box.querySelector('#was-sty-body');
+    var lab = function (t) { var d = document.createElement('div'); d.style.cssText = 'color:#8696a0'; d.textContent = t; return d; };
+    body.appendChild(lab('Heading (optional \u2014 a default name is used when empty)'));
+    var head = document.createElement('input'); head.id = 'was-sty-heading'; head.dir = 'auto'; head.value = cfg.heading; head.placeholder = 'You';
+    head.style.cssText = UI_S + ';width:100%;box-sizing:border-box'; body.appendChild(head);
+    body.appendChild(lab('Text'));
+    var ta = document.createElement('textarea'); ta.id = 'was-sty-text'; ta.dir = 'auto'; ta.rows = 5;
+    ta.placeholder = '*bold* _italic_ ~strike~ `code` ```mono```\n- bullet   1. number   > quote';
+    ta.style.cssText = UI_S + ';width:100%;box-sizing:border-box;resize:vertical;font:13px system-ui'; body.appendChild(ta);
+
+    // Advanced (collapsed)
+    var adv = document.createElement('details'); adv.id = 'was-sty-adv'; adv.style.cssText = 'border:1px solid #2a3942;border-radius:8px;padding:6px 10px';
+    var sum = document.createElement('summary'); sum.textContent = 'Advanced'; sum.style.cssText = 'cursor:pointer;color:#d1d7db'; adv.appendChild(sum);
+    var prow = document.createElement('div'); prow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0';
+    prow.appendChild(document.createTextNode('Preset'));
+    var psel = document.createElement('select'); psel.id = 'was-sty-preset'; psel.style.cssText = UI_S;
+    [['1', '1 \u2014 green (default)'], ['2', '2 \u2014 pink'], ['0', 'None \u2014 set every option']].forEach(function (x) { var o = document.createElement('option'); o.value = x[0]; o.textContent = x[1]; psel.appendChild(o); });
+    psel.value = String(cfg.preset); prow.appendChild(psel);
+    var mkb = function (t, fn) { var b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.style.cssText = UI_B; b.onclick = fn; return b; };
+    var fields = {};
+    var fill = function (n) { STY_KEYS.forEach(function (k) { fields[k].value = STY_SHORTCUTS.indexOf(k) > -1 ? '' : (STY_PRESETS[n][k] || ''); }); refresh(); };
+    prow.appendChild(mkb('Fill from preset 1', function () { fill(1); }));
+    prow.appendChild(mkb('Fill from preset 2', function () { fill(2); }));
+    prow.appendChild(mkb('Clear all', function () { STY_KEYS.forEach(function (k) { fields[k].value = ''; }); refresh(); }));
+    adv.appendChild(prow);
+    var hint = document.createElement('div'); hint.id = 'was-sty-hint'; hint.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 6px'; adv.appendChild(hint);
+    var groups = {};
+    STY_FIELDS.forEach(function (f) {
+      var g = groups[f[2]];
+      if (!g) {
+        var gt = document.createElement('div'); gt.textContent = f[2]; gt.style.cssText = 'color:#d1d7db;margin:6px 0 2px'; adv.appendChild(gt);
+        g = groups[f[2]] = document.createElement('div'); g.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px'; adv.appendChild(g);
+      }
+      var l = document.createElement('label'); l.style.cssText = 'display:flex;flex-direction:column;gap:2px;color:#aebac1;font-size:11px' + (f[0] === 'font' ? ';grid-column:1/-1' : '');
+      var lt = document.createElement('span'); lt.setAttribute('data-sty-label', f[0]); lt.textContent = f[1];
+      var row = document.createElement('span'); row.style.cssText = 'display:flex;gap:4px;align-items:center';
+      var inp = document.createElement('input'); inp.setAttribute('data-sty-key', f[0]); inp.value = cfg.opts[f[0]] || ''; inp.style.cssText = UI_S + ';flex:1;min-width:0';
+      row.appendChild(inp);
+      if (STY_COLORS.indexOf(f[0]) > -1) { var sw = document.createElement('span'); sw.setAttribute('data-sty-swatch', f[0]); sw.style.cssText = 'width:16px;height:16px;border-radius:4px;border:1px solid rgba(127,127,127,.55);flex:none'; /* not #2a3942: the light theme repaints that */ row.appendChild(sw); }
+      l.appendChild(lt); l.appendChild(row); g.appendChild(l); fields[f[0]] = inp;
+    });
+    body.appendChild(adv);
+
+    // Preview + actions
+    var pv = document.createElement('div'); pv.style.cssText = 'background:#e7e2dc;border-radius:8px;padding:10px;min-height:40px;display:flex;align-items:center;justify-content:center';
+    var img = document.createElement('img'); img.id = 'was-sty-img'; img.alt = 'preview'; img.style.cssText = 'max-width:100%;display:none'; pv.appendChild(img);
+    var err = document.createElement('div'); err.id = 'was-sty-err'; err.style.cssText = 'color:#ff8a8a;white-space:pre-wrap';
+    var meta = document.createElement('div'); meta.id = 'was-sty-meta'; meta.style.cssText = 'color:#8696a0;font-size:11px';
+    body.appendChild(lab('Preview')); body.appendChild(pv); body.appendChild(err); body.appendChild(meta);
+    var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px';
+    var bIns = mkb('Add to draft', function () { act('insert'); }); bIns.id = 'was-sty-insert'; bIns.style.cssText = UI_B + ';background:#128c4a;color:#fff';
+    var bCopy = mkb('Copy image', function () { act('copy'); }); bCopy.id = 'was-sty-copy';
+    var bDl = mkb('Download PNG', function () { act('download'); }); bDl.id = 'was-sty-download';
+    var bCancel = mkb('Cancel', function () { close(); });
+    acts.appendChild(bCancel); acts.appendChild(bDl); acts.appendChild(bCopy); acts.appendChild(bIns);
+    body.appendChild(acts);
+
+    var current = { url: '', err: '' };
+    var readOpts = function () { var o = {}; STY_KEYS.forEach(function (k) { var v = fields[k].value.trim(); if (v) o[k] = v; }); return o; };
+    var presetNow = function () { return +psel.value; };
+    function syncHints() {
+      var p = presetNow();
+      hint.textContent = p ? 'Preset ' + p + ': leave a field empty to keep the preset value (shown faded). Shortcuts: accent = bar + name, padding = both paddings, width = fixed width, height = fixed height.'
+        : 'No preset: every option is required (shortcuts count for the options they replace). Tip: "Fill from preset" then edit.';
+      STY_KEYS.forEach(function (k) {
+        var sc = STY_SHORTCUTS.indexOf(k) > -1;
+        fields[k].placeholder = p ? (sc ? 'optional' : (STY_PRESETS[p][k] || '')) : (sc ? 'optional shortcut' : 'required');
+        var lt = adv.querySelector('[data-sty-label="' + k + '"]'); var f = STY_FIELDS.filter(function (x) { return x[0] === k; })[0];
+        lt.textContent = f[1] + (!p && !sc ? ' *' : '');
+        var sw = adv.querySelector('[data-sty-swatch="' + k + '"]');
+        if (sw) { var v = fields[k].value.trim() || (p ? (STY_PRESETS[p][k] || '') : ''); var named = { green: '#1d8755', teal: '#028377', pink: '#d42966' }[v]; sw.style.background = named || (v && CSS.supports('color', v) ? v : 'transparent'); }
+      });
+    }
+    function refresh() {
+      syncHints();
+      try {
+        current.url = styRender(ta.value, head.value, presetNow(), readOpts()); current.err = '';
+        img.src = current.url; img.style.display = '';
+        img.onload = function () { meta.textContent = img.naturalWidth + ' \u00d7 ' + img.naturalHeight + ' px PNG \u00b7 text past \u201cmax rows\u201d is cut with \u2026 (preset 1: 2 rows, preset 2: 3; Infinity = all)'; };
+        err.textContent = '';
+      } catch (e) {
+        current.url = ''; current.err = String(e && e.message || e);
+        img.style.display = 'none'; meta.textContent = ''; err.textContent = current.err;
+      }
+      var ok = !!current.url && !!ta.value.trim();
+      [bIns, bCopy, bDl].forEach(function (b) { b.disabled = !ok; b.style.opacity = ok ? '' : '.5'; b.style.cursor = ok ? 'pointer' : 'not-allowed'; });
+    }
+    var timer = null;
+    var later = function () { clearTimeout(timer); timer = setTimeout(refresh, 150); };
+    [head, ta].concat(STY_KEYS.map(function (k) { return fields[k]; })).forEach(function (el) { el.addEventListener('input', later); });
+    psel.onchange = refresh;
+    function remember() { prefs.styledText = normalizeStyled({ preset: presetNow(), opts: readOpts(), heading: head.value }); return savePrefs(); }
+    function act(kind) {
+      refresh();
+      if (!current.url || !ta.value.trim()) { if (!ta.value.trim()) err.textContent = 'Type some text first.'; return; }
+      remember();
+      dataURLToBlob(current.url).then(function (blob) {
+        if (kind === 'download') { saveBlob(blob, 'stylized-' + Date.now() + '.png'); toast('Downloaded'); return; }
+        if (kind === 'copy') return copyImage(blob).then(function () { toast('Image copied \u2014 paste it anywhere with Ctrl+V'); }, function (e) { waInfo('Copy failed: ' + (e && e.message || e) + '\n\nUse Download PNG instead.'); });
+        close();
+        return insertImageIntoDraft(blob).then(function (how) {
+          if (how === 'editor') toast('Added to your draft \u2014 add a caption if you like, then send');
+          else if (how === 'copied') toast('If WhatsApp\u2019s image editor didn\u2019t open, click the message box and press Ctrl+V (the image is on your clipboard)');
+          else toast('If WhatsApp\u2019s image editor didn\u2019t open, use Copy image or Download PNG');
+        }, function (e) { waInfo(String(e && e.message || e)); });
+      });
+    }
+    var w = overlay('wa-stealth-styled', box, function () { clearTimeout(timer); remember(); });
+    shieldKeys(box);
+    function close() { if (w.__close) w.__close(); }
+    if (cfg.preset === 0 || Object.keys(cfg.opts).length) adv.open = true;
+    refresh();
+    setTimeout(function () { try { ta.focus(); } catch (e) {} }, 0);
+    return w;
+  }
+
   function decorate() {
     // Voice notes and media: decided from WhatsApp's message data first, page markup as a fallback.
     // Which buttons appear follows Settings > General > In-chat buttons.
@@ -3467,7 +4131,7 @@
         if (ex) ex.title = rt;
         else { placeButtons(node, node.querySelector('.message-in, .message-out, [data-testid="msg-container"]')); addBtn(node, '\u2713', rt, function (b) { var fresh = rcptAvail(id); if (fresh) receiptMenu(b, fresh); }); }
       } else drop('\u2713');
-      if (!kind) return;
+      if (!kind || isOwnMsg(node, id)) return; // your own media gets no buttons (and no injected bar)
       placeButtons(node, node.querySelector('.message-in, .message-out, [data-testid="msg-container"]')); // anchor to the bubble, not the tiny play/media icon
       if (kind === 'audio' && cb.listen) {
         addBtn(node, 'Listen', 'Download and play here, no played receipt', function () {
@@ -3519,6 +4183,9 @@
       });
     });
     try { updateSelBar(); } catch (e) {}
+    try { ensureStyledBtn(); } catch (e) { logE('stylized-text button', e); }
+    // An emptied bar (buttons switched off, nothing left to send) is removed with its layout tweak.
+    document.querySelectorAll('[data-was-bar]').forEach(function (b) { if (!b.children.length) b.remove(); });
     // View-once placeholders: explain, never bypass
     document.querySelectorAll(VIEW_ONCE_SEL).forEach(function (el) {
       var host = el.parentElement; if (!host) return;
@@ -3820,6 +4487,18 @@
       var info = { filter: rcptFilterActive() ? 'active' : 'not found', sender: !!state.stanzaSend, pendingQuery: !!state.pendingRead, seen: rcpt.seen, rewritten: rcpt.rewritten };
       return { status: rcptFilterActive() || !(W && W.isFullReady) ? 'pass' : 'warn', info: info };
     });
+    step('stylized text renderer (presets 1 / 2, none needs every option)', function () {
+      var a = styRender('WAS *self-test* \u05e9\u05dc\u05d5\u05dd', '', 1, {}), b = styRender('WAS self-test', 'Test', 2, {});
+      if (!/^data:image\/png;base64,/.test(a) || !/^data:image\/png;base64,/.test(b) || a === b) throw new Error('renderer did not return two different PNGs');
+      var noneErr = ''; try { styRender('x', '', 0, {}); } catch (e) { noneErr = e.message; }
+      if (!/preset/i.test(noneErr)) throw new Error('none without options was accepted');
+      var full = styRender('x', '', 0, STY_PRESETS[1]);
+      return { info: { preset1: Math.round(a.length / 1024) + ' kB', preset2: Math.round(b.length / 1024) + ' kB', noneComplete: /^data:image\/png/.test(full), button: !!document.querySelector('[data-was-sty]') } };
+    });
+    step('own chat is exempt from stealth (receipts to yourself)', function () {
+      var ids = meIds();
+      return { status: ids.length || !(W && W.isFullReady) ? 'pass' : 'warn', info: { ownIdsKnown: ids.length, passedThisSession: rcpt.selfPassed || 0 } };
+    });
     step('outbound monitor (nothing sent to contacts on its own)', function () {
       // Every stanza WhatsApp Web emits is tallied. `sends` counts content messages / calls - things a contact receives.
       // It only grows when you actually send; wa-js never adds to it on its own.
@@ -3987,7 +4666,7 @@
   }
   // Fresh in-memory receipt / media state for the sandbox (the real one is restored on exit).
   function sandboxResetMem() {
-    rcpt = { seen: 0, byType: {}, rewritten: { read: 0, played: 0, delivery: 0 }, sentOwn: 0, ownFailed: 0, lastError: '' };
+    rcpt = { seen: 0, byType: {}, rewritten: { read: 0, played: 0, delivery: 0 }, sentOwn: 0, ownFailed: 0, lastError: '', selfPassed: 0 };
     outbound = { total: 0, byTag: {}, sends: 0, recent: [] };
     rcptState = {}; rcptTpl = {}; rcptTplOrder = []; pendingRows = {}; rcptAllowUntil = {};
     mediaIdx = {}; fhIdx = {}; mediaStats = { stored: {}, skippedRules: 0, skippedSize: 0, fetchFail: 0, lastError: '' }; cacheTried = {}; autoQueue = [];
@@ -4005,6 +4684,7 @@
       rcpt = rc.rcpt; outbound = rc.outbound; rcptState = rc.rcptState; rcptTpl = rc.rcptTpl; rcptTplOrder = rc.rcptTplOrder; pendingRows = rc.pendingRows; rcptAllowUntil = rc.rcptAllowUntil;
       mediaIdx = rc.mediaIdx; fhIdx = rc.fhIdx; mediaStats = rc.mediaStats; cacheTried = rc.cacheTried; mediaFetcher = rc.mediaFetcher; autoQueue = rc.autoQueue; Object.assign(state, rc.mods);
       var sb2 = document.getElementById('wa-stealth-selbar'); if (sb2) sb2.remove();
+      meCache = { at: 0, ids: [] };
       sandboxSaved = null; state.testing = false;
       return deleteDb(SANDBOX_DB);
     }).then(function () {
@@ -4036,6 +4716,8 @@
         waHookCount: waHookCount, presHookCount: presHookCount, filterSummary: filterSummary, exportConfig: exportConfig, collectSettings: collectSettings,
         applySettings: applySettings, configImportSummary: configImportSummary, normalizePrefs: normalizePrefs, setPref: setPref,
         decorate: decorate, rebuildHistIdx: rebuildHistIdx, histFlags: histFlags, placeButtons: placeButtons, msgMediaKind: msgMediaKind, playedHooked: playedHooked, showMessageHistory: showMessageHistory,
+        quoteImage: quoteImage, styRender: styRender, styOptions: styOptions, normalizeStyled: normalizeStyled, composerParts: composerParts, ensureStyledBtn: ensureStyledBtn,
+        insertImageIntoDraft: insertImageIntoDraft, showStyledText: showStyledText, isMeJid: isMeJid, isSelfTarget: isSelfTarget, setMeIds: function (a) { meCache = { at: Date.now() + 1e12, ids: (a || []).slice() }; },
         onStanza: onStanza, receiptDecision: receiptDecision, nodeWith: nodeWith, rcptAvail: rcptAvail, bulkRead: bulkRead, bulkPlayed: bulkPlayed, sendOwnReceipt: sendOwnReceipt,
         selectedMsgNodes: selectedMsgNodes, updateSelBar: updateSelBar, waJid: waJid, storeMedia: storeMedia, getMediaFor: getMediaFor, fetchByKeys: fetchByKeys, decryptMedia: decryptMedia, encryptMedia: encryptMedia,
         mediaKeysOf: mediaKeysOf, onWaMediaPut: onWaMediaPut, grabResolved: grabResolved, watchModel: watchModel, rescueMedia: rescueMedia, missingMedia: missingMedia, fetchMissing: fetchMissing,
@@ -4150,7 +4832,7 @@
         stealth: { on: state.on, presence: Object.assign({}, config.presence), presenceHooks: presHookCount(), presenceBlocked: state.presenceBlocked, testing: state.testing, internalHooks: waHookCount(), wajsHooks: state.hooks.length - waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked,
           eventsBound: eventsBound, events: Object.assign({}, state.counts), waModuleMarkers: Object.assign({}, state.waMarkers),
           spoof: { visibilityState: document.visibilityState, hidden: document.hidden } },
-        receipts: { filterActive: rcptFilterActive(), stanzaSender: !!state.stanzaSend, pendingReadQuery: !!state.pendingRead, seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten),
+        receipts: { filterActive: rcptFilterActive(), stanzaSender: !!state.stanzaSend, pendingReadQuery: !!state.pendingRead, seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten), ownChatKnown: meIds().length > 0, ownChatPassed: rcpt.selfPassed || 0,
           receiptsOnHand: rcptTplOrder.length, sentByWas: rcpt.sentOwn, sendFailed: rcpt.ownFailed, lastError: rcpt.lastError },
         outbound: { total: outbound.total, sends: outbound.sends, byTag: Object.assign({}, outbound.byTag), recent: outbound.recent.slice(-10) },
         media: { auto: prefs.autoMedia, rescueDeleted: prefs.rescueDeleted, taps: { lru: !!state.lru, blobCache: !!state.blobCache }, storedThisSession: Object.assign({}, mediaStats.stored), skippedByRules: mediaStats.skippedRules, skippedBySize: mediaStats.skippedSize,
@@ -4558,7 +5240,7 @@
 
   // Escape closes the top-most open WAS surface (one per press). Works whatever has focus, except inside the PDF
   // plugin, which swallows keys - its title-bar Close covers that.
-  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-kindovr', 'wa-stealth-msg', 'wa-stealth-debug', 'wa-stealth-panel'];
+  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-kindovr', 'wa-stealth-msg', 'wa-stealth-styled', 'wa-stealth-debug', 'wa-stealth-panel'];
   function closeTopModal() {
     if (dbg.picking) { stopPicker(); return true; } // Esc cancels element-picking first
     var cands = MODAL_IDS.map(function (id) { return document.getElementById(id); }).filter(Boolean);
@@ -4736,6 +5418,8 @@
     lastSeen: function (jid) { return checkLastSeen(normJid(jid)); },
     receipts: function () { return { filterActive: rcptFilterActive(), seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten), receiptsOnHand: rcptTplOrder.length, sentByWas: rcpt.sentOwn }; },
     outbound: function () { return JSON.parse(JSON.stringify(outbound)); },
+    me: function () { return meIds().slice(); },
+    stylizedText: function () { return showStyledText(); },
     markRead: function (ids) { return bulkRead([].concat(ids).map(rcptAvail).filter(Boolean)); },
     markPlayed: function (ids) { return bulkPlayed([].concat(ids).map(rcptAvail).filter(Boolean)); },
     fetchMedia: function (messageId) { var f = fullId(messageId) || messageId; return idb.get(f).then(function (r) { return getMediaFor(f, r, 'manual'); }); },
