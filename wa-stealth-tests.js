@@ -11,7 +11,7 @@
  */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = '1.16.0';
+  var BUNDLE_VERSION = '1.17.0';
   var SUITES = [
     ['live', 'Live: hooks & loader'], ['rules', 'Rules engine'], ['migration', 'Legacy migration'], ['capture', 'Capture'],
     ['panel', 'History panel & list'], ['exports', 'Exports'], ['io', 'Imports / exports'], ['prune', 'Pruning'], ['settings', 'Settings & status UI'], ['chat', 'Chat buttons & play guard'], ['receipts', 'Receipts: read / played, own chat'], ['media', 'Media capture & download keys'], ['viewonce', 'View once (message bar)'], ['walimits', 'Presence force, info, limits, device, analytics'], ['previews', 'Link-preview servers blocked']
@@ -969,14 +969,16 @@
         if (!live && W.loader) {
           var dev0 = JSON.parse(JSON.stringify(kit.prefs.device)), ds0 = JSON.parse(JSON.stringify({ a: fn.deviceState.applied, m: fn.deviceState.mode })), or0 = fn.deviceState.orig;
           var req0 = window.require, mr0 = W.loader.moduleRequire;
-          var uam = { UA: { os: 'mac os', osVersion: '10.15.7', browser: 'chrome' } }, cm = { DEVICE_PLATFORM: '1', getCompanionWebClientFromBrowser: function () { return 1; } };
-          window.require = function (n) { if (n === 'WAWebUA') return uam; if (n === 'WAWebCompanionRegClientUtils') return cm; throw new Error('unknown ' + n); };
+          var uam = { UA: { os: 'mac os', parser: { getOS: function () { return { name: 'Mac OS', version: '10.15.7' }; }, getBrowser: function () { return { name: 'Chrome', version: '159' }; } } } };
+          window.require = function (n) { if (n === 'WAWebUA') return uam; throw new Error('unknown ' + n); };
           fn.deviceState.orig = null;
           kit.prefs.device = { on: true, type: 2, os: 'Haiku', version: '' };
-          var okU = fn.applyDeviceName(), u1 = { t: cm.getCompanionWebClientFromBrowser(), dp: cm.DEVICE_PLATFORM, os: uam.UA.os, v: uam.UA.osVersion };
+          var uaP = uam.UA.parser, okU = fn.applyDeviceName(), u1 = { os: uaP.getOS(), b: uaP.getBrowser().name, ua: uam.UA.os };
+          kit.prefs.device = { on: true, type: 0, custom: 'Work laptop', os: '', version: '' }; fn.applyDeviceName();
+          var u3 = { os: uaP.getOS().name, b: uaP.getBrowser().name };
           kit.prefs.device = { on: false, type: 2, os: 'Haiku', version: '' }; fn.applyDeviceName();
-          var u2 = { t: cm.getCompanionWebClientFromBrowser(), dp: cm.DEVICE_PLATFORM, os: uam.UA.os };
-          t.check('device name (current WhatsApp): browser type and OS reported as set, empty version keeps WhatsApp\u2019s; off gives WhatsApp\u2019s own back', okU && u1.t === 2 && u1.dp === '2' && u1.os === 'Haiku' && u1.v === '10.15.7' && u2.t === 1 && u2.dp === '1' && u2.os === 'mac os', [u1, u2]);
+          var u2 = { os: uaP.getOS().name, b: uaP.getBrowser().name };
+          t.check('device name (current WhatsApp, UA parser): Firefox + Haiku, version kept, WhatsApp’s own OS flag untouched; Custom = unknown browser + your text; off = WhatsApp’s own', okU && u1.os.name === 'Haiku' && u1.os.version === '10.15.7' && u1.b === 'Firefox' && u1.ua === 'mac os' && u3.os === 'Work laptop' && !/^(Chrome|Firefox|IE|Opera|Safari|Edge)$/.test(u3.b) && u2.os === 'Mac OS' && u2.b === 'Chrome', [u1, u3, u2]);
           // older builds
           var dm = { default: { info: function () { return { name: 'Chrome', os: 'Linux', version: '120', ua: 'UA' }; }, hardRefresh: function () {} } };
           var srch0 = W.loader.search;
@@ -1098,5 +1100,5 @@
     };
     return SUITES.map(function (s) { var x = suites[s[0]]; return { id: s[0], name: s[1], live: !!x.live, run: x.run }; });
   }
-  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.25.0', suiteNames: SUITES, create: create };
+  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.26.0', suiteNames: SUITES, create: create };
 })();
