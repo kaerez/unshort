@@ -11,7 +11,7 @@
  */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = '1.14.0';
+  var BUNDLE_VERSION = '1.16.0';
   var SUITES = [
     ['live', 'Live: hooks & loader'], ['rules', 'Rules engine'], ['migration', 'Legacy migration'], ['capture', 'Capture'],
     ['panel', 'History panel & list'], ['exports', 'Exports'], ['io', 'Imports / exports'], ['prune', 'Pruning'], ['settings', 'Settings & status UI'], ['chat', 'Chat buttons & play guard'], ['receipts', 'Receipts: read / played, own chat'], ['media', 'Media capture & download keys'], ['viewonce', 'View once (message bar)'], ['walimits', 'Presence force, info, limits, device, analytics'], ['previews', 'Link-preview servers blocked']
@@ -175,7 +175,21 @@
           t.check('kind "record nothing" honoured', ids.indexOf(rid(J.chan, 'N2')) < 0);
           t.check('status-contact "record nothing" honoured', ids.indexOf(rid(J.st, 'S9', J.c)) < 0);
           t.check('other status still captured', ids.indexOf(rid(J.st, 'S8', J.b)) > -1);
-          kit.config = null;
+          // edits and deletions follow the same rules as new messages: content type per kind, one chat, one group sender
+          kit.config = { kinds: { group: { capture: { text: false } } }, overrides: { [J.d]: { disabled: true } } };
+          return fn.recordEdit({ id: rid(J.grp2, 'GE1', J.c), msg: { body: 'edited, never seen before', type: 'chat' } })
+            .then(function () { return fn.recordRevoke({ refId: rid(J.grp2, 'GR1', J.c) }); })
+            .then(function () { return fn.recordRevoke({ refId: rid(J.grp2, 'GR2', J.c), msg: { type: 'image' } }); })
+            .then(function () { return fn.recordEdit({ id: rid(J.d, 'DE1'), msg: { body: 'edit in a chat set to record nothing' } }); })
+            .then(function () { return fn.recordRevoke({ refId: rid(J.d, 'DR1') }); })
+            .then(function () { return fn.recordEdit({ id: rid(J.a, 'AE9'), msg: { body: 'edit in an ordinary DM' } }); })
+            .then(function () { return fn.idb.all(); })
+            .then(function (all2) {
+              var ids2 = all2.map(function (r) { return r.id; });
+              t.check('group text off: a text edit and an unseen deletion in a group are not kept; a deleted group photo is', ids2.indexOf(rid(J.grp2, 'GE1', J.c)) < 0 && ids2.indexOf(rid(J.grp2, 'GR1', J.c)) < 0 && ids2.indexOf(rid(J.grp2, 'GR2', J.c)) > -1, ids2);
+              t.check('chat set to record nothing: its edits and deletions are not kept; other DMs still are', ids2.indexOf(rid(J.d, 'DE1')) < 0 && ids2.indexOf(rid(J.d, 'DR1')) < 0 && ids2.indexOf(rid(J.a, 'AE9')) > -1, ids2);
+              kit.config = null;
+            });
         });
       } },
 
@@ -831,6 +845,14 @@
         var oi = fn.voSendOptions('image', ' hi '), ov = fn.voSendOptions('video'), oa = fn.voSendOptions('voice'), ot = fn.voSendOptions('text', 'ignored');
         t.check('send options: explicit type, isViewOnce, markIsRead false (wa-js\u2019s default would mark the chat read)', [oi, ov, oa, ot].every(function (o) { return o.isViewOnce === true && o.markIsRead === false && ['image', 'video', 'audio'].indexOf(o.type) > -1; }), [oi, ov, oa, ot]);
         t.check('voice = audio + isPtt (wa-js keeps view once for audio only as a voice message); text = image; caption only when typed', oa.type === 'audio' && oa.isPtt === true && ot.type === 'image' && ot.caption === undefined && oi.caption === 'hi' && ov.caption === undefined, [oa, ot, oi]);
+        // per-kind switches (restored at once): a kind that is off is refused by the sender itself, nothing reaches wa-js
+        var vk0 = JSON.parse(JSON.stringify(kit.prefs.viewOnceKinds)), cb0 = kit.prefs.chatButtons.viewonce;
+        kit.prefs.viewOnceKinds = { image: true, video: false, voice: true, text: true };
+        var kOn = [fn.voKindOn('image'), fn.voKindOn('video'), fn.voAnyOn()];
+        var refusedP = fn.sendViewOnce('972500000000@c.us', 'video', new Blob(['x'], { type: 'video/mp4' })).then(function () { return 'sent'; }, function (e) { return String(e && e.message || e); });
+        kit.prefs.viewOnceKinds = { image: false, video: false, voice: false, text: false };
+        var none = fn.voAnyOn(); kit.prefs.viewOnceKinds = vk0; kit.prefs.chatButtons.viewonce = false; var master = fn.voAnyOn(); kit.prefs.chatButtons.viewonce = cb0;
+        t.check('kind switches: a kind that is off is off; all off (or the main switch off) = no view once', kOn[0] === true && kOn[1] === false && kOn[2] === true && none === false && master === false, { kOn: kOn, none: none, master: master });
         t.check('kinds: photo / video / audio recognised, documents not', fn.voKindOf({ type: 'image/jpeg' }) === 'image' && fn.voKindOf({ type: 'video/mp4' }) === 'video' && fn.voKindOf({ type: 'audio/mpeg' }) === 'voice' && fn.voKindOf({ type: 'application/pdf' }) === null);
         // the Ogg Opus encoder, on a generated 1 s tone (no network, nothing sent)
         var rate = 48000, n = rate, ctxOk = typeof OfflineAudioContext !== 'undefined';
@@ -861,7 +883,7 @@
           var preSkip = u[27 + 1 + 10] | (u[27 + 1 + 11] << 8);
           t.check('Opus encoder: Ogg pages with valid CRCs, OpusHead + OpusTags first, begin / end flags', str(0, 4) === 'OggS' && str(28, 8) === 'OpusHead' && pages > 10 && badCrc === 0 && flagsFirst === 2 && flagsLast === 4, { pages: pages, badCrc: badCrc });
           t.check('Opus encoder: length from the last granule = the 1 s source', Math.abs((lastGran - preSkip) / 48000 - 1) < 0.01 && Math.abs(r.v.seconds - 1) < 0.01, { lastGran: lastGran, preSkip: preSkip, seconds: r.v.seconds });
-        }).then(function () { return textP; }).then(function (ti) {
+        }).then(function () { return refusedP.then(function (rf) { t.check('a kind switched off is refused by the sender (nothing reaches wa-js)', /switched off in Settings/.test(rf), rf); }); }).then(function () { return textP; }).then(function (ti) {
           t.check('text -> PNG image (1200 px wide)', ti.f.type === 'image/png' && ti.w === 1200 && ti.h > 100, { w: ti.w, h: ti.h });
           var fx = null;
           if (!live) {
@@ -918,41 +940,78 @@
         t.check('analytics: wa-js switch off, beacon + image to Google analytics stopped locally', window.WPPConfig.disableGoogleAnalytics === true && window.WPPConfig.googleAnalyticsId === null && q === true && fn.gaBlock.blocked - b0 === 2 && img.getAttribute('src') === null, { stopped: fn.gaBlock.blocked - b0 });
         t.check('analytics block leaves other hosts alone', !fn.gaBlock.test('https://web.whatsapp.com/x') && !fn.gaBlock.test('https://mmg.whatsapp.net/v/t62/x') && fn.gaBlock.test('https://region1.google-analytics.com/g/collect'));
         fn.gaBlock.blocked = b0;
-        // 3. limits: only clear pin / forward names, numbers only, your values
-        var lim = kit.prefs.limits, savedLim = JSON.parse(JSON.stringify(lim)), seen0 = Object.keys(fn.abState.seen);
-        lim.share = { on: true, value: 100 }; lim.pin = { on: false, value: 10 };
-        var d1 = fn.abDecide('forward_max_chats_test', 5), d2 = fn.abDecide('frequently_forwarded_threshold_test', 5), d3 = fn.abDecide('pinned_chats_limit_test', 3), d4 = fn.abDecide('forward_max_chats_flag_test', true);
+        // 3. limits: the two places wa-js's own conn.setLimit changes (forward limit constant, pinned-chat count)
+        var lim = kit.prefs.limits, savedLim = JSON.parse(JSON.stringify(lim)), ps0 = JSON.parse(JSON.stringify(fn.limState.pin));
+        lim.pin = { on: false, value: 10 };
+        var c1 = fn.pinCount(3);
         lim.pin = { on: true, value: 10 };
-        var d5 = fn.abDecide('pinned_chats_limit_test', 3), d6 = fn.abDecide('web_something_else_test', 7);
-        t.check('limits: forward limit -> 100, pinned -> 10 only when on; thresholds, flags and other settings untouched', d1 === 100 && d2 === 5 && d3 === 3 && d4 === true && d5 === 10 && d6 === 7, [d1, d2, d3, d4, d5, d6]);
-        kit.prefs.limits = savedLim; Object.keys(fn.abState.seen).forEach(function (k) { if (seen0.indexOf(k) < 0) delete fn.abState.seen[k]; }); Object.keys(fn.abState.overridden).forEach(function (k) { if (/_test$/.test(k)) delete fn.abState.overridden[k]; });
-        // the wrapper on a stand-in for WhatsApp's settings module (sandbox only: the real one is wrapped once WhatsApp loads)
+        var c2 = fn.pinCount(3), c3 = fn.pinCount(9), c4 = fn.pinCount(10), c5 = fn.pinCount(0);
+        t.check('limits: pinned count answered 1 below your number (pin allowed), real count from it on, untouched when off', c1 === 3 && c2 === 1 && c3 === 1 && c4 === 10 && c5 === 0, [c1, c2, c3, c4, c5]);
+        kit.prefs.limits = savedLim; Object.assign(fn.limState.pin, ps0);
         if (!live) {
-          var realAb = function (n) { return n === 'forward_max_chats_x' ? 5 : 1; }, mod = { getABPropConfigValue: realAb }, map = new WeakMap([[realAb, 'ABMOD']]);
-          var saveA = fn.abState.installed;
-          var wa = W.whatsapp || (W.whatsapp = {}); var fns0 = wa.functions, map0 = wa._moduleIdMap, ld0 = W.loader && W.loader.loadModule;
-          wa.functions = { getABPropConfigValue: realAb }; wa._moduleIdMap = map; W.loader = W.loader || {}; W.loader.loadModule = function (id) { return id === 'ABMOD' ? mod : null; };
-          fn.abState.installed = false;
-          var ok = fn.installAbOverride(), got = mod.getABPropConfigValue('forward_max_chats_x');
-          wa.functions = fns0; wa._moduleIdMap = map0; W.loader.loadModule = ld0; fn.abState.installed = saveA; delete fn.abState.seen.forward_max_chats_x; delete fn.abState.overridden.forward_max_chats_x;
-          t.check('limits: WhatsApp\u2019s own module function is replaced, so WhatsApp reads your value', ok === true && got === (kit.prefs.limits.share.on ? kit.prefs.limits.share.value : 5), { ok: ok, got: got });
+          // stand-ins for WhatsApp's pin-count module and server constants (sandbox only)
+          var realPin = function () { return 3; }, pmod = { getNumChatsPinned: realPin }, K = { MULTICAST_LIMIT_GLOBAL: 5 }, map = new WeakMap([[realPin, 'PINMOD']]);
+          var wa = W.whatsapp || (W.whatsapp = {}); var fns0 = wa.functions, map0 = wa._moduleIdMap, K0 = wa.ServerPropsConstants, ld0 = W.loader && W.loader.loadModule, st0 = JSON.parse(JSON.stringify(fn.limState));
+          wa.functions = { getNumChatsPinned: realPin }; wa._moduleIdMap = map; wa.ServerPropsConstants = K; W.loader = W.loader || {}; W.loader.loadModule = function (id) { return id === 'PINMOD' ? pmod : null; };
+          fn.limState.pin.wrapped = false; fn.limState.share.orig = undefined;
+          kit.prefs.limits = { pin: { on: true, value: 10 }, share: { on: true, value: 100 } };
+          fn.applyLimits();
+          var g1 = pmod.getNumChatsPinned(), f1 = K.MULTICAST_LIMIT_GLOBAL;
+          kit.prefs.limits = { pin: { on: false, value: 10 }, share: { on: false, value: 100 } };
+          fn.applyLimits();
+          var g2 = pmod.getNumChatsPinned(), f2 = K.MULTICAST_LIMIT_GLOBAL;
+          wa.functions = fns0; wa._moduleIdMap = map0; wa.ServerPropsConstants = K0; W.loader.loadModule = ld0; kit.prefs.limits = savedLim;
+          fn.limState.pin = st0.pin; fn.limState.share = st0.share;
+          t.check('limits: WhatsApp\u2019s own pin-count function and forward limit are changed, and given back when off', g1 === 1 && f1 === 100 && g2 === 3 && f2 === 5, { g1: g1, f1: f1, g2: g2, f2: f2 });
         } else t.note('live: ' + fn.limitsStatusText());
-        // 4. device name on a stand-in device-info module (never the real one)
+        // 4. device name on stand-ins (never the real modules): current builds (WAWebUA + the companion browser type), then
+        //    the older info() module
         if (!live && W.loader) {
+          var dev0 = JSON.parse(JSON.stringify(kit.prefs.device)), ds0 = JSON.parse(JSON.stringify({ a: fn.deviceState.applied, m: fn.deviceState.mode })), or0 = fn.deviceState.orig;
+          var req0 = window.require, mr0 = W.loader.moduleRequire;
+          var uam = { UA: { os: 'mac os', osVersion: '10.15.7', browser: 'chrome' } }, cm = { DEVICE_PLATFORM: '1', getCompanionWebClientFromBrowser: function () { return 1; } };
+          window.require = function (n) { if (n === 'WAWebUA') return uam; if (n === 'WAWebCompanionRegClientUtils') return cm; throw new Error('unknown ' + n); };
+          fn.deviceState.orig = null;
+          kit.prefs.device = { on: true, type: 2, os: 'Haiku', version: '' };
+          var okU = fn.applyDeviceName(), u1 = { t: cm.getCompanionWebClientFromBrowser(), dp: cm.DEVICE_PLATFORM, os: uam.UA.os, v: uam.UA.osVersion };
+          kit.prefs.device = { on: false, type: 2, os: 'Haiku', version: '' }; fn.applyDeviceName();
+          var u2 = { t: cm.getCompanionWebClientFromBrowser(), dp: cm.DEVICE_PLATFORM, os: uam.UA.os };
+          t.check('device name (current WhatsApp): browser type and OS reported as set, empty version keeps WhatsApp\u2019s; off gives WhatsApp\u2019s own back', okU && u1.t === 2 && u1.dp === '2' && u1.os === 'Haiku' && u1.v === '10.15.7' && u2.t === 1 && u2.dp === '1' && u2.os === 'mac os', [u1, u2]);
+          // older builds
           var dm = { default: { info: function () { return { name: 'Chrome', os: 'Linux', version: '120', ua: 'UA' }; }, hardRefresh: function () {} } };
-          var srch0 = W.loader.search, dev0 = JSON.parse(JSON.stringify(kit.prefs.device));
+          var srch0 = W.loader.search;
+          window.require = function () { throw new Error('none'); }; W.loader.moduleRequire = function () { throw new Error('none'); };
           W.loader.search = function (f) { return f(dm) ? dm : null; };
-          kit.prefs.device = { on: true, browser: 'Firefox', os: 'Haiku', version: '' };
+          kit.prefs.device = { on: true, type: 2, os: 'Haiku', version: '' };
           var okD = fn.applyDeviceName(), i1 = dm.default.info();
-          kit.prefs.device = { on: false, browser: 'Firefox', os: 'Haiku', version: '' };
+          kit.prefs.device = { on: false, type: 2, os: 'Haiku', version: '' };
           var i2 = dm.default.info();
-          W.loader.search = srch0; kit.prefs.device = dev0;
-          t.check('device name: browser / platform reported as set, empty fields keep WhatsApp\u2019s, off = WhatsApp\u2019s own', okD && i1.name === 'Firefox' && i1.os === 'Haiku' && i1.version === '120' && i1.ua === 'UA' && i2.name === 'Chrome' && i2.os === 'Linux', [i1, i2]);
-        } else t.note('live: WhatsApp reports ' + JSON.stringify(fn.currentDeviceReport()));
+          W.loader.search = srch0; W.loader.moduleRequire = mr0; window.require = req0; kit.prefs.device = dev0;
+          fn.deviceState.orig = or0; fn.deviceState.applied = ds0.a; fn.deviceState.mode = ds0.m;
+          t.check('device name (older WhatsApp info()): reported as set, empty fields keep WhatsApp\u2019s, off = WhatsApp\u2019s own', okD && i1.name === 'Firefox' && i1.os === 'Haiku' && i1.version === '120' && i1.ua === 'UA' && i2.name === 'Chrome' && i2.os === 'Linux', [i1, i2]);
+        } else t.note('live: WhatsApp reports ' + JSON.stringify(fn.currentDeviceReport()) + ' (WAS setting ' + (fn.deviceState.applied ? 'in use' : 'not in use') + ')');
         // 5. platform from message ids (wa-js getPlatformFromMessage's rule)
         t.check('platform from message ids: Android / iPhone / Web', fn.platformOfMsgId('false_1@c.us_' + 'A'.repeat(32)) === 'android' && fn.platformOfMsgId({ id: '3A1B2C3D4E5F' }) === 'iphone' && fn.platformOfMsgId('false_1@c.us_3EB0ABCDEF') === 'web' && fn.platformOfMsgId('false_1@c.us_ABCDEF') === 'unknown');
-        // 6. settings file
-        return fn.exportConfig().then(function (data) {
+        // 6. contact info on a stand-in shaped like wa-js 4.8.6 (sandbox only): contact.get is async, the contact is filed
+        //    under its LID, getStatus resolves to the text itself
+        var infoP = Promise.resolve();
+        if (!live && W) {
+          var PN = '972500000099@c.us', LID = '199999999999999@lid', c0 = W.contact, b0l = W.blocklist;
+          W.contact = { get: function (id) { return Promise.resolve(id === LID ? { name: 'Saved Name', pushname: 'Push', isMyContact: true } : undefined); },
+            queryExists: function () { return Promise.resolve({ wid: { _serialized: PN }, lid: { _serialized: LID }, biz: false }); },
+            getStatus: function () { return Promise.resolve('Hello there'); },
+            getPnLidEntry: function () { return Promise.resolve({ phoneNumber: { _serialized: PN }, lid: { _serialized: LID }, contact: { name: 'Saved Name' } }); },
+            getProfilePictureUrl: function () { return Promise.resolve(undefined); },
+            getCommonGroups: function (id) { return Promise.resolve(id === LID ? [{ _serialized: '120363000000000099@g.us' }] : []); } };
+          W.blocklist = { isBlocked: function () { return false; } };
+          infoP = fn.contactInfo(PN).then(function (o) {
+            t.check('info: saved contact found under the LID, about read as text, groups via the LID', o.savedContact === true && o.name === 'Saved Name' && o.about === 'Hello there' && Array.isArray(o.commonGroups) && o.commonGroups.length === 1 && o.lid === LID, o);
+          }, function (e) { t.check('info lookup', false, String(e && e.message || e)); }).then(function () { W.contact = c0; W.blocklist = b0l; });
+          var fj = fn.infoJidFromInput;
+          t.check('info: typed numbers (+972 50-…, 00972…) become ids; a local 0… number asks for the country code', fj('+972 50-000-0099').jid === PN && fj('00972500000099').jid === PN && !!fj('050-0000099').error);
+        }
+        // 7. settings file
+        return infoP.then(function () { return fn.exportConfig(); }).then(function (data) {
           t.check('settings file carries limits and device name', data.settings.limits && data.settings.limits.share && typeof data.settings.limits.share.value === 'number' && data.settings.device && 'browser' in data.settings.device && data.config.presence.force != null, { limits: data.settings.limits, device: data.settings.device });
         });
       } },
@@ -983,7 +1042,7 @@
           t.check('General shows stealth, badge, debug, export option', ['Stealth on', 'Show the', 'Debug mode', 'HTML exports: embed'].every(function (k) { return labels.some(function (l) { return l.indexOf(k) > -1; }); }), labels.slice(0, 8));
           t.check('General shows in-chat buttons (3) and the play guard', /In-chat buttons/.test(txt) && ['Listen (voice notes)', 'View / Download (media)', 'History (edited / deleted)'].every(function (k) { return txt.indexOf(k) > -1; }) && /Ask before WhatsApp/.test(txt));
           t.check('General shows history filters and snippets', /History filters: Show:/.test(txt) && /Debug JS snippets:/.test(txt));
-          t.check('General shows the view-once button switch, and no stylized-text or link-card switch', /View once \(message bar, left of the mic\)/.test(txt) && !/Stylized text/.test(txt) && !/Link card/.test(txt));
+          t.check('General shows the view-once switch with its four kinds, and no stylized-text or link-card switch', /View once button in the message bar \(left of the mic\)/.test(txt) && /Photos/.test(txt) && /Videos/.test(txt) && /Voice messages/.test(txt) && /Text \(sent as an image\)/.test(txt) && !/Stylized text/.test(txt) && !/Link card/.test(txt));
           t.check('General shows the receipts button switch and media capture', /\u2713 Receipts \(mark read \/ played\)/.test(txt) && /Media capture/.test(txt) && /Rescue media of deleted messages/.test(txt) && /Receipt filter:/.test(txt));
           var msel = t.qa('select', box).filter(function (s) { return [].some.call(s.options, function (o) { return o.value === 'all'; }); })[0];
           t.set(msel, 'all'); t.check('media capture choice saved', kit.prefs.autoMedia === 'all');
@@ -1039,5 +1098,5 @@
     };
     return SUITES.map(function (s) { var x = suites[s[0]]; return { id: s[0], name: s[1], live: !!x.live, run: x.run }; });
   }
-  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.24.0', suiteNames: SUITES, create: create };
+  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.25.0', suiteNames: SUITES, create: create };
 })();
