@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.24.0
+// @version      6.24.1
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -84,7 +84,7 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.24.0';
+  var VERSION = '6.24.1';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -1999,6 +1999,7 @@
         '<span id="was-theme" data-was-themechip="1" title="Switch light / dark" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u263C Light</span>' +
         '<span id="was-settings" title="Retention, size limits, capture and ignore rules" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u2699 Settings</span>' +
         '<span id="was-statuspanel" title="Statuses & profile photos" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Statuses</span>' +
+        '<span id="was-infopanel" title="Contact info: names, ids, platform, about, business, groups in common (the open chat, or any number)" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Info</span>' +
         '<span id="was-close" title="Close" style="cursor:pointer;padding:2px 8px;border-radius:6px;background:#2a3942;font-weight:700">\u2715</span></div>' +
       '<div style="padding:10px 12px">' +
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">' +
@@ -2026,7 +2027,7 @@
     clampPanel();
     var pdrag = null, dragEl = panelEl.querySelector('#was-drag');
     dragEl.addEventListener('pointerdown', function (e) {
-      if (/was-close|was-theme|was-settings|was-statuspanel/.test(e.target.id)) return;
+      if (/was-close|was-theme|was-settings|was-statuspanel|was-infopanel/.test(e.target.id)) return;
       var r = panelEl.getBoundingClientRect(); pdrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
       try { dragEl.setPointerCapture(e.pointerId); } catch (er) {}
     });
@@ -2044,6 +2045,7 @@
     panelEl.querySelector('#was-theme').onclick = toggleTheme;
     panelEl.querySelector('#was-settings').onclick = showSettingsPanel;
     panelEl.querySelector('#was-statuspanel').onclick = showStatusPanel;
+    panelEl.querySelector('#was-infopanel').onclick = function () { showContactInfo(''); };
     panelEl.querySelector('#was-refresh').onclick = renderHistory;
     panelEl.querySelector('#was-prune').onclick = function () { pruneNowInteractive(); };
     panelEl.querySelector('#was-fetch-missing').onclick = function () {
@@ -2909,7 +2911,7 @@
     box.style.cssText = 'background:#111b21;color:#e9edef;width:540px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;padding:14px;font:12px system-ui';
     box.innerHTML = '<b>Statuses &amp; profile photos</b> <span style="color:#777">v' + VERSION + '</span>' +
       '<div style="color:#8696a0;margin:6px 0">Viewing or downloading here sends no "viewed"/"seen" receipt.</div>' +
-      '<div style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap"><input id="was-dp-jid" placeholder="Number or name@lid \u2192 profile photo" style="padding:4px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;flex:1;min-width:160px">' +
+      '<div style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap"><input id="was-dp-jid" placeholder="Number or name@lid \u2192 photo / info" style="padding:4px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;flex:1;min-width:160px">' +
       '<button id="was-dp-view" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#128c4a;color:#fff;cursor:pointer">View photo</button>' +
       '<button id="was-dp-dl" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Download</button>' +
       '<button id="was-dp-info" title="Contact info: names, ids, platform, about, business, groups in common (empty box: the open chat)" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Info</button></div>' +
@@ -3779,37 +3781,51 @@
   function showContactInfo(jid) {
     jid = normJid(jid);
     if (!jid) { var ac = activeChatInfo(); jid = ac && jidKind(ac.id) === 'dm' ? ac.id : ''; }
-    if (!jid) { waInfo('Enter a number in the box, or open a 1:1 chat first.'); return null; }
     var box = document.createElement('div'); box.className = 'was-root';
     box.style.cssText = 'background:#0b141a;color:#e9edef;width:520px;max-width:95vw;max-height:90vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
     box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b style="flex:1">Contact info</b></div>' +
-      '<div id="was-info-body" style="padding:12px"><div style="color:#8696a0">Looking up ' + esc(personText(jid)) + '\u2026</div></div>';
+      '<div style="display:flex;gap:6px;padding:12px 12px 0"><input id="was-info-jid" placeholder="Number (with country code) or name@lid" style="' + UI_S + ';flex:1">' +
+      '<button id="was-info-go" style="' + UI_B + ';background:#128c4a;color:#fff">Look up</button></div>' +
+      '<div id="was-info-body" style="padding:12px"></div>';
     var w = overlay('wa-stealth-info', box);
     shieldKeys(box);
-    var body = box.querySelector('#was-info-body');
-    contactInfo(jid).then(function (info) {
-      body.innerHTML = '';
-      var note = document.createElement('div'); note.style.cssText = 'color:#8696a0;font-size:11px;margin-bottom:8px';
-      note.textContent = 'From WhatsApp (the same lookups it makes when you open a profile; the person is not notified). Platform is read from their message ids: it shows the device that sent each message.';
-      body.appendChild(note);
-      var tb = document.createElement('table'); tb.id = 'was-info-table'; tb.style.cssText = 'width:100%;border-collapse:collapse';
-      INFO_LABELS.forEach(function (l) {
-        var v = info[l[0]]; if (v == null || v === '' || (Array.isArray(v) && !v.length)) return;
-        if (typeof v === 'boolean') v = v ? 'yes' : 'no';
-        else if (Array.isArray(v)) v = v.join(', ');
-        else if (typeof v === 'object') v = Object.keys(v).filter(function (k) { return v[k] != null; }).map(function (k) { return k + ': ' + v[k]; }).join(' \u00b7 ');
-        var tr = document.createElement('tr'); tr.setAttribute('data-info', l[0]);
-        var a = document.createElement('td'); a.style.cssText = 'color:#8696a0;padding:3px 8px 3px 0;vertical-align:top;white-space:nowrap'; a.textContent = l[1];
-        var b = document.createElement('td'); b.style.cssText = 'padding:3px 0;word-break:break-word'; b.setAttribute('dir', 'auto'); b.textContent = String(v);
-        tr.appendChild(a); tr.appendChild(b); tb.appendChild(tr);
-      });
-      body.appendChild(tb);
-      var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:10px';
-      var cp = document.createElement('button'); cp.textContent = 'Copy JSON'; cp.style.cssText = UI_B; cp.onclick = function () { copyText(JSON.stringify(info, null, 2)).then(function () { toast('Copied'); }); };
-      acts.appendChild(cp); body.appendChild(acts);
-    }, function (e) { body.textContent = String(e && e.message || e); });
+    var body = box.querySelector('#was-info-body'), jin = box.querySelector('#was-info-jid'), seq = 0;
+    function look(j) {
+      j = normJid(j);
+      if (!j) { body.innerHTML = '<div style="color:#8696a0">Type a number above, or open a 1:1 chat and press Info again.</div>'; return; }
+      jin.value = j.replace(/@c\.us$/, '');
+      var my = ++seq;
+      body.innerHTML = '<div style="color:#8696a0">Looking up ' + esc(personText(j)) + '\u2026</div>';
+      contactInfo(j).then(function (info) {
+        if (my !== seq) return;
+        body.innerHTML = '';
+        var note = document.createElement('div'); note.style.cssText = 'color:#8696a0;font-size:11px;margin-bottom:8px';
+        note.textContent = 'From WhatsApp (the same lookups it makes when you open a profile; the person is not notified). Platform is read from their message ids: it shows the device that sent each message.';
+        body.appendChild(note);
+        var tb = document.createElement('table'); tb.id = 'was-info-table'; tb.style.cssText = 'width:100%;border-collapse:collapse';
+        INFO_LABELS.forEach(function (l) {
+          var v = info[l[0]]; if (v == null || v === '' || (Array.isArray(v) && !v.length)) return;
+          if (typeof v === 'boolean') v = v ? 'yes' : 'no';
+          else if (Array.isArray(v)) v = v.join(', ');
+          else if (typeof v === 'object') v = Object.keys(v).filter(function (k) { return v[k] != null; }).map(function (k) { return k + ': ' + v[k]; }).join(' \u00b7 ');
+          var tr = document.createElement('tr'); tr.setAttribute('data-info', l[0]);
+          var a = document.createElement('td'); a.style.cssText = 'color:#8696a0;padding:3px 8px 3px 0;vertical-align:top;white-space:nowrap'; a.textContent = l[1];
+          var b = document.createElement('td'); b.style.cssText = 'padding:3px 0;word-break:break-word'; b.setAttribute('dir', 'auto'); b.textContent = String(v);
+          tr.appendChild(a); tr.appendChild(b); tb.appendChild(tr);
+        });
+        body.appendChild(tb);
+        var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:10px';
+        var cp = document.createElement('button'); cp.textContent = 'Copy JSON'; cp.style.cssText = UI_B; cp.onclick = function () { copyText(JSON.stringify(info, null, 2)).then(function () { toast('Copied'); }); };
+        acts.appendChild(cp); body.appendChild(acts);
+      }, function (e) { if (my === seq) body.textContent = String(e && e.message || e); });
+    }
+    box.querySelector('#was-info-go').onclick = function () { look(jin.value); };
+    jin.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); look(jin.value); } });
+    look(jid);
+    setTimeout(function () { try { if (!jid) jin.focus(); } catch (e) {} }, 0);
     return w;
   }
+
 
   // ---------- WhatsApp limits (pinned chats, forward / share) ----------
   // WhatsApp Web reads its limits through getABPropConfigValue(name). WAS wraps that function in WhatsApp's own module
