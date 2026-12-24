@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.24.1
+// @version      6.25.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -84,7 +84,7 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.24.1';
+  var VERSION = '6.25.0';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -110,9 +110,10 @@
   var instance = { version: VERSION, at: Date.now(), duplicates: 0, duplicateVersions: [], ignoredWPP: 0, loader: {}, onDuplicate: null };
   try { Object.defineProperty(window, '__wasInstance', { value: instance, writable: false, configurable: false }); } catch (e) { window.__wasInstance = instance; }
   // wa-js 4.8.x builds link previews through third-party servers (<host>/v1/link-preview/...): every link you type is
-  // loaded from them as an image to get around WhatsApp's page rules. WAS blocks those requests (and asks wa-js for an
-  // empty server list): wa-js then drops the servers and falls back to WhatsApp's own preview fetcher, so your links
-  // stay between you and WhatsApp.
+  // loaded from them as an image to get around WhatsApp's page rules. wa-js copies its server list when it loads, before
+  // this script runs, so the empty list set here only covers later reads: what stops the leak is blocking the requests.
+  // Each server then fails once, wa-js drops it and falls back to WhatsApp's own preview fetcher (verified against wa-js's
+  // own modules in the order Tampermonkey loads them), so your links stay between you and WhatsApp.
   var lpLeak = { blocked: 0, hosts: {}, active: false, configCleared: false };
   (function blockLinkPreviewServers() {
     var RE = /^https?:\/\/[^/]+\/v1\/link-preview\//i;
@@ -435,6 +436,10 @@
       var c = {}; CATS.forEach(function (k) { if (o.capture[k] != null) c[k] = !!o.capture[k]; });
       if (Object.keys(c).length) out.capture = c;
     }
+    // stealth for this layer ('' / absent = follow the layer above, finally the global stealth settings)
+    if (o.rcpt === 'send' || o.rcpt === 'hide') out.rcpt = o.rcpt;
+    if (o.typing === 'show' || o.typing === 'hide') out.typing = o.typing;
+    if (o.presence === 'real' || o.presence === 'online' || o.presence === 'offline') out.presence = o.presence;
     return out;
   }
   function normalizeConfig(v) {
@@ -523,6 +528,7 @@
     if (o.retentionDays != null && o.retentionDays !== '') e.retentionDays = +o.retentionDays;
     if (o.maxMediaMB != null && o.maxMediaMB !== '') e.maxMediaMB = +o.maxMediaMB;
     if (o.capture) Object.assign(e.capture, o.capture);
+    ['rcpt', 'typing', 'presence'].forEach(function (k) { if (o[k]) e[k] = o[k]; });
     return e;
   }
   function globalCfg() { var g = config.global; return { disabled: false, ignored: false, retentionDays: g.retentionDays, maxMediaMB: g.maxMediaMB, capture: Object.assign({}, g.capture) }; }
@@ -550,6 +556,22 @@
   function captureAllowed(m) {
     var e = recCfg(m); if (e.disabled) return false;
     return e.capture[msgCategory(m)] !== false;
+  }
+  // Per-chat stealth (rules: global -> chat kind -> chat). '' = the global settings decide.
+  function stealthOf(chat) {
+    chat = String(chat || ''); if (!chat) return {};
+    try { var e = chat === STATUS_JID ? kindCfg('status') : effCfg(chat); return { rcpt: e.rcpt || '', typing: e.typing || '', presence: e.presence || '' }; } catch (er) { return {}; }
+  }
+  function rcptHiddenFor(chat) { var r = stealthOf(chat).rcpt; return r === 'send' ? false : r === 'hide' ? true : state.on; }
+  function typingHiddenFor(chat) { var r = stealthOf(chat).typing; return r === 'show' ? false : r === 'hide' ? true : state.on && !!(config.presence || {}).hideTyping; }
+  // Your presence is one setting for the whole account: a chat's presence rule applies while that chat is open.
+  function presenceMode() {
+    var p = config.presence || {}, ac = null;
+    try { var a = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat(); ac = a ? serialize(a.id) : null; } catch (e) {}
+    var r = ac ? stealthOf(ac).presence : '';
+    if (r) return r;
+    if (p.force === 'online' || p.force === 'offline') return p.force;
+    return state.on && p.ghost ? 'ghost' : 'real';
   }
   // Max stored bytes for one media blob of this record (0 = unlimited).
   function mediaCapBytes(m) { var mb = recCfg(m).maxMediaMB; return mb > 0 ? mb * 1024 * 1024 : 0; }
@@ -673,6 +695,7 @@
         var at = nowISO();
         if (!old) { old = snapshot(m, ev.chat); old.id = id; fillFromId(old); old.versions = [{ text: '(prior version not captured)', at: at, kind: 'unknown-prior' }]; }
         fillFromId(old);
+        if (!captureAllowed(old)) return; // the rules (chat, kind, sender, content type) say not to keep this
         if (!old.pushname) old.pushname = msgPushname(m);
         old.versions = old.versions || [];
         if (newText && old.text !== newText) old.versions.push({ text: newText, at: at, kind: 'edit' });
@@ -693,6 +716,8 @@
         fillFromId(old);
         if (!old.chatId) old.chatId = serialize(ev.from) || serialize(ev.to) || '';
         if (!old.author) old.author = serialize(ev.author) || serialize(ev.from) || '';
+        var mt = ev.msg && ev.msg.type && ev.msg.type !== 'revoked' ? ev.msg.type : null;
+        if (!captureAllowed(mt && old.type === 'revoked' ? Object.assign({}, old, { type: mt }) : old)) return; // the rules say not to keep this
         old.deletedAt = at; old.revokeType = ev.type || 'revoke';
         return idb.put(old).then(function () { return idb.event({ kind: 'delete', id: id, at: at, type: old.revokeType }); }).then(function () { if (old.media) rescueMedia(old); });
       });
@@ -868,6 +893,9 @@
   function hasKey(m, k) { try { return k in m; } catch (e) { return false; } }
   // Receipt targets block while stealth is on. Presence targets (prefix PRES.) block only when their own setting is on too.
   function presenceGate(k) { return function () { return state.on && !!(config.presence && config.presence[k]); }; }
+  // Receipt hooks: hidden per chat (rules), the global stealth switch when the chat is unknown.
+  function rcptGate() { var c = targetChatId(arguments[0]); return c ? rcptHiddenFor(c) : state.on; }
+  function typingGate() { var c = targetChatId(arguments[0]); return c ? typingHiddenFor(c) : state.on && !!(config.presence || {}).hideTyping; }
   var WA_TARGETS = [
     { id: 'chatRead', test: function (m) { return isFn(m, 'markChatRead') && (isFn(m, 'markStatusRead') || isFn(m, 'sendAddOnReadReceipts') || hasKey(m, 'prepareChatReadReceiptOrigins')); },
       fns: ['markChatRead', 'markEditedMsgsRead', 'markStatusRead', 'sendAddOnReadReceipts'] },
@@ -880,12 +908,12 @@
       obj: function (m) { return m.Stream; }, fns: ['markAvailable', 'markUnavailable'],
       gateFor: function (n) {
         return n === 'markAvailable'
-          ? function () { var p = config.presence || {}; return p.force === 'offline' || (p.force !== 'online' && state.on && !!p.ghost); }
-          : function () { return (config.presence || {}).force === 'online'; }; // markUnavailable: blocked only while forced online
+          ? function () { var m = presenceMode(); return m === 'offline' || m === 'ghost'; }
+          : function () { return presenceMode() === 'online'; }; // markUnavailable: blocked only while online is forced
       } },
     // ChatPresence: "typing..." and "recording audio..." indicators (wa-js finds it by markComposing).
     { id: 'typing', presence: true, test: function (m) { return isFn(m, 'markComposing') && isFn(m, 'markRecording') && isFn(m, 'markPaused'); },
-      fns: ['markComposing', 'markRecording'], gate: presenceGate('hideTyping') },
+      fns: ['markComposing', 'markRecording'], gate: typingGate },
     // Receipt stanza filter (delivered / read / played), see Layer 3. Same condition wa-js uses for this module.
     { id: 'stanza', extra: true, test: function (m) { return isFn(m, 'encodeStanza') && isFn(m, 'decodeStanza'); }, tap: function (m) { hookStanzaEncoder(m); } },
     // Not hooked, only kept: the stanza sender (Mark read / played) and WhatsApp's list of pending read receipts.
@@ -930,19 +958,28 @@
   function presHookCount() { return state.hooks.filter(function (h) { return h.indexOf('PRES.') === 0; }).length; }
   // When ghost is active, drop any "online" state WhatsApp Web already announced (markUnavailable itself is never blocked).
   var presenceTimer = null;
+  var lastPresMode = null, presChat = null;
   function applyPresence() {
-    var p = config.presence || {}, ref = state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; })[0], S = ref && ref.obj;
+    var ref = state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; })[0], S = ref && ref.obj;
     clearInterval(presenceTimer); presenceTimer = null;
-    if (p.force === 'online' || p.force === 'offline') {
+    var mode = presenceMode(), prev = lastPresMode; lastPresMode = mode;
+    if (mode === 'online' || mode === 'offline') {
       // Re-assert every 30 s: WhatsApp resets its own state after reconnects; the hooks keep the other direction blocked.
-      var want = p.force === 'online', push = function () {
+      var want = mode === 'online', push = function () {
         try { if (S && (S.available !== want || !presenceTimer)) { if (want) S.markAvailable(); else S.markUnavailable(); } } catch (e) { logW('forced presence failed', e); }
       };
-      push(); presenceTimer = setInterval(push, 30000);
+      push(); presenceTimer = setInterval(function () { if (presenceMode() !== mode) { applyPresence(); return; } push(); }, 30000);
       return;
     }
-    if (!(state.on && p.ghost)) return;
-    try { if (S && typeof S.markUnavailable === 'function') S.markUnavailable(); } catch (e) { logW('markUnavailable failed', e); }
+    if (mode === 'ghost') { try { if (S && typeof S.markUnavailable === 'function') S.markUnavailable(); } catch (e) { logW('markUnavailable failed', e); } return; }
+    // 'real': WhatsApp decides. Coming from a hidden state because a chat's rule says real, be online as WhatsApp would be.
+    if (prev && prev !== 'real' && prev !== 'online') try { if (S && document.hasFocus && document.hasFocus()) S.markAvailable(); } catch (e) {}
+  }
+  // A chat with its own presence rule was opened or left: apply the new mode.
+  function presenceChatCheck() {
+    var ac = null; try { var a = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat(); ac = a ? serialize(a.id) : null; } catch (e) {}
+    if (ac === presChat) return; presChat = ac;
+    if (presenceMode() !== lastPresMode) applyPresence();
   }
   function hookFn(obj, name, path, gate) {
     try {
@@ -951,9 +988,9 @@
       if (!(name in obj)) return;
       if (typeof obj[name] !== 'function' || obj[name].__waStealth) return;
       var orig = obj[name], isPres = path.indexOf('PRES.') === 0;
-      var block = gate || function () { return state.on; };
+      var block = gate || rcptGate;
       var wrapped = function () {
-        if (block() && (isPres || !(hookAllowUntil > Date.now())) && (isPres || !isSelfTarget(arguments[0]))) {
+        if (block.apply(this, arguments) && (isPres || !(hookAllowUntil > Date.now())) && (isPres || !isSelfTarget(arguments[0]))) {
           if (isPres) { state.presenceBlocked++; if (state.presenceBlocked < 20 || state.presenceBlocked % 50 === 0) log('presence blocked', path + '.' + name, '(#' + state.presenceBlocked + ')'); }
           else { state.blocked++; log('blocked', path + '.' + name); }
           return Promise.resolve({ unreadCount: 0, wid: arguments[0] });
@@ -984,7 +1021,7 @@
     bindEvents();
     var full = !!(window.WPP.isFullReady || window.WPP.isReady);
     if (full) state.wppReady = true;
-    if (full) { if (!abState.installed) installAbOverride(); if (!deviceState.applied) applyDeviceName(); }
+    if (full) { if (!limState.pin.wrapped || limState.share.orig === undefined) applyLimits(); if (!deviceState.applied) applyDeviceName(); }
     HOOK_NAMES.forEach(function (n) { hookFn(window.WPP.chat, n, 'WPP.chat'); });
     // WPP.whatsapp (including .functions) is deliberately NOT touched: every key is a wa-js lazy getter that runs a full
     // module search when read and logs "Module X was not found" when this WhatsApp build lacks it. wa-js reads the
@@ -1136,8 +1173,8 @@
     if (type && type !== 'read' && type !== 'played') return node; // inactive, read-self, played-self, sender, retry...
     if (!type) { ids.forEach(function (id) { rememberTpl(id, node, rec); }); return node; } // delivered always sent, kept only as a template for Mark read / played
     if (isMeJid(attrStr(a.to)) && !attrStr(a.participant)) { rcpt.selfPassed++; ids.forEach(function (id) { markSent(id, type); }); return node; } // your own chat: only your devices see it
-    var d = receiptDecision(type, { on: state.on, allowed: rcptAllowed(rec) });
-    if (d === 'pass') { ids.forEach(function (id) { markSent(id, type); }); return node; }
+    var d = receiptDecision(type, { on: rcptHiddenFor(rcptChatKey(rec)), allowed: rcptAllowed(rec) });
+    if (d === 'pass') { ids.forEach(function (id) { markSent(id, type); }); scheduleDecorate(); return node; } // sent: its \u2713 button goes
     var na = Object.assign({}, a); na.type = 'inactive';
     rcpt.rewritten[tk]++;
     var n = rcpt.rewritten[tk]; if (n < 20 || n % 50 === 0) log('blocked ' + type + ' receipt \u2192 inactive', rcptChatKey(rec), ids.length + ' msg' + (ids.length > 1 ? 's' : ''), '(#' + n + ')');
@@ -1306,9 +1343,40 @@
     var items = [];
     var oops = function (e) { waInfo('Receipt failed: ' + (e && e.message || e)); };
     if (av.read) items.push(['r', rcptTpl[av.hash] ? 'Mark read' : 'Mark read (WhatsApp marks the chat read up to here)', function () { bulkRead([av]).then(function (r) { bulkReport('Read', r); }, oops); }]);
+    if (av.read) items.push(['u', 'Mark read: every received message up to and including this one', function () {
+      chatUnread(av.chat, av.model && av.model.t != null ? av.model.t : null, av).then(function (list) { return bulkRead(list); }).then(function (r) { bulkReport('Read', r); }, oops);
+    }]);
     if (av.played) items.push(['p', 'Mark played', function () { bulkPlayed([av]).then(function (r) { bulkReport('Played', r); }, oops); }]);
     if (!items.length) { toast('Nothing left to send for this message'); return; }
     popMenu(anchor, 'Send receipt for this message', items);
+  }
+  // Received messages of a chat whose read receipt is still unsent: what WhatsApp lists as pending plus the loaded ones,
+  // optionally only up to a message time (inclusive). `must` is always included.
+  function chatUnread(chat, maxT, must) {
+    var P = state.pendingRead;
+    var q = P ? Promise.resolve().then(function () { return P.queryPendingReadReceiptMsgRows(chat); }).then(function (rows) {
+      var ids = {}; (rows || []).forEach(function (r) { var i = serialize(r && r.id); if (i) ids[i] = 1; });
+      pendingRows[chat] = { at: Date.now(), ids: ids, busy: false }; return Object.keys(ids);
+    }, function () { return []; }) : Promise.resolve([]);
+    return q.then(function (pend) {
+      var out = [], seen = {};
+      var add = function (full, m) {
+        if (!full || seen[full]) return; seen[full] = 1;
+        if (maxT != null) { m = m || msgModel(full); if (m && (m.t || 0) > maxT) return; }
+        var av = rcptAvail(full); if (av && av.read) out.push(av);
+      };
+      if (must) { seen[must.full] = 1; if (must.read) out.push(must); }
+      try { var store = window.WPP.whatsapp.MsgStore; (store && store.getModelsArray ? store.getModelsArray() : []).forEach(function (m) { if (m && m.id && !m.id.fromMe && serialize(m.id.remote) === chat) add(serialize(m.id), m); }); } catch (e) {}
+      pend.forEach(function (full) { add(full); });
+      return out;
+    });
+  }
+  // Mark every received message of a chat as read (from its WAS rules dialog).
+  function markChatAllRead(chat) {
+    return chatUnread(chat, null, null).then(function (list) {
+      if (!list.length) return { ok: 0, fail: [], total: 0, upTo: 0 };
+      return bulkRead(list);
+    });
   }
   // Remember which receipts WAS sent (read / played) across reloads, so buttons stay hidden for them.
   var rcptSaveTimer = null;
@@ -1749,8 +1817,39 @@
     return lines.join('\n').replace(/[\u2066\u2069]/g, '');
   }
   // Copy a history record: media -> image on clipboard (falls back to its text); text -> text.
-  function copyRecord(rec, getBlob) {
-    var isMedia = isMediaRecord(rec) || MEDIA_TYPES.indexOf(rec.waType || rec.type) > -1;
+  // What an entry can be copied as: its attachment(s) (the file itself) and its text (all versions, or one version).
+  // One choice is done at once; more open a small menu to pick from. Used by the History list and the History dialog.
+  function mediaWord(rec) {
+    var t = String((rec.media && rec.media.type) || rec.waType || rec.type || '');
+    return /image/.test(t) ? 'photo' : /video|gif|ptv/.test(t) ? 'video' : /ptt/.test(t) ? 'voice message' : /audio/.test(t) ? 'audio' : /document|pdf/.test(t) ? 'document' : /sticker/.test(t) ? 'sticker' : 'attachment';
+  }
+  function recAttachments(rec, getBlob) {
+    var has = !!getBlob && (isMediaRecord(rec) || !!rec.media || rec.blob instanceof Blob || mediaStored(rec.id));
+    return has ? [{ label: 'The ' + mediaWord(rec), get: getBlob }] : [];
+  }
+  function copyChoices(rec, getBlob) {
+    var items = [], vs = (rec.versions || []).filter(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped' && v.kind !== 'unknown-prior' && v.text; });
+    var short = function (t) { t = String(t).replace(/\s+/g, ' ').trim(); return t.length > 48 ? t.slice(0, 48) + '\u2026' : t; };
+    recAttachments(rec, getBlob).forEach(function (a, i) { items.push(['m' + i, a.label + ' (the file)', function () { copyRecord(rec, a.get, true); }]); });
+    if (vs.length > 1) items.push(['a', 'Text: all versions', function () { copyText(recordAsText(rec)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }]);
+    vs.forEach(function (v, i) { items.push(['v' + i, (vs.length > 1 ? v.kind + ': ' : 'Text: ') + short(v.text), function () { copyText(String(v.text)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }]); });
+    return items;
+  }
+  function copyMenu(anchor, rec, getBlob) {
+    var it = copyChoices(rec, getBlob);
+    if (!it.length) { toast('Nothing to copy'); return; }
+    if (it.length === 1) { it[0][2](); return; }
+    popMenu(anchor, 'Copy what?', it);
+  }
+  function downloadMenu(anchor, rec, getBlob) {
+    var at = recAttachments(rec, getBlob);
+    var dl = function (a) { a.get().then(function (b) { saveBlob(b); }).catch(function (e) { waInfo('Media unavailable: ' + (e && e.message || e)); }); };
+    if (!at.length) { toast('No attachment'); return; }
+    if (at.length === 1) { dl(at[0]); return; }
+    popMenu(anchor, 'Download which?', at.map(function (a, i) { return ['d' + i, a.label, function () { dl(a); }]; }));
+  }
+  function copyRecord(rec, getBlob, fileOnly) {
+    var isMedia = fileOnly || isMediaRecord(rec) || MEDIA_TYPES.indexOf(rec.waType || rec.type) > -1;
     var hasText = (rec.versions || []).some(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped' && v.text; });
     if (isMedia && getBlob) {
       return getBlob().then(copyBlobToClipboard).then(function () { toast('Copied to clipboard'); }).catch(function (e) {
@@ -2000,6 +2099,7 @@
         '<span id="was-settings" title="Retention, size limits, capture and ignore rules" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">\u2699 Settings</span>' +
         '<span id="was-statuspanel" title="Statuses & profile photos" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Statuses</span>' +
         '<span id="was-infopanel" title="Contact info: names, ids, platform, about, business, groups in common (the open chat, or any number)" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Info</span>' +
+        '<span id="was-chatpanel" title="Start a chat with any number or wa.me link (nothing is sent until you write)" style="cursor:pointer;padding:2px 6px;border-radius:6px;background:#2a3942">Chat</span>' +
         '<span id="was-close" title="Close" style="cursor:pointer;padding:2px 8px;border-radius:6px;background:#2a3942;font-weight:700">\u2715</span></div>' +
       '<div style="padding:10px 12px">' +
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">' +
@@ -2027,7 +2127,7 @@
     clampPanel();
     var pdrag = null, dragEl = panelEl.querySelector('#was-drag');
     dragEl.addEventListener('pointerdown', function (e) {
-      if (/was-close|was-theme|was-settings|was-statuspanel|was-infopanel/.test(e.target.id)) return;
+      if (/was-close|was-theme|was-settings|was-statuspanel|was-infopanel|was-chatpanel/.test(e.target.id)) return;
       var r = panelEl.getBoundingClientRect(); pdrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
       try { dragEl.setPointerCapture(e.pointerId); } catch (er) {}
     });
@@ -2046,6 +2146,7 @@
     panelEl.querySelector('#was-settings').onclick = showSettingsPanel;
     panelEl.querySelector('#was-statuspanel').onclick = showStatusPanel;
     panelEl.querySelector('#was-infopanel').onclick = function () { showContactInfo(''); };
+    panelEl.querySelector('#was-chatpanel').onclick = function () { showStartChat(); };
     panelEl.querySelector('#was-refresh').onclick = renderHistory;
     panelEl.querySelector('#was-prune').onclick = function () { pruneNowInteractive(); };
     panelEl.querySelector('#was-fetch-missing').onclick = function () {
@@ -2064,6 +2165,7 @@
     var qTimer = null;
     var changed = function (persist) { if (persist) saveFilters(); clearTimeout(qTimer); qTimer = setTimeout(renderHistory, 150); };
     panelEl.querySelector('#was-list').addEventListener('click', onListClick);
+    panelEl.style.overflowAnchor = 'none';
     panelEl.addEventListener('scroll', virtSchedule, { passive: true });
     var host = panelEl;
     loadFilters().then(function () {
@@ -2464,6 +2566,9 @@
     });
   }
   var LINK = 'cursor:pointer;color:#8ab4f8;text-decoration:underline dotted';
+  // History colours: the sender and the chat / group name each on their own background (Settings; dark text on it).
+  var HL_DEFAULTS = { sender: { on: true, color: '#ffd8a8' }, chat: { on: true, color: '#c3ecc3' } };
+  function hlStyle(k) { var c = (prefs.histColors || {})[k]; return c && c.on && /^#[0-9a-f]{6}$/i.test(c.color) ? 'background:' + c.color + ';color:#1b1b1b;border-radius:4px;padding:0 4px' : ''; }
   // ----- Virtualized history list: only rows near the viewport are in the DOM; heights are measured and cached. -----
   var virt = null, virtRaf = 0;
   function rowHtml(m, L, i) {
@@ -2473,12 +2578,12 @@
       '<span style="cursor:pointer;color:#ffd180" data-act="ignore">' + (ignored ? 'unignore' : 'ignore') + '</span> ' +
       '<span style="cursor:pointer;color:#8ab4f8" data-act="rules" title="Capture / ignore rules for this chat">\u2699</span> ' +
       '<span style="cursor:pointer;color:#8ab4f8" data-act="export" title="Export this whole chat (all captured entries)">export</span> ' +
-      (isMediaRecord(m) ? '<span style="cursor:pointer;color:#8ab4f8" data-act="media">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-act="dl">download</span> ' : '') +
+      (isMediaRecord(m) || m.media || m.blob instanceof Blob || mediaStored(m.id) ? '<span style="cursor:pointer;color:#8ab4f8" data-act="media" title="View the attachment (no receipt)">view/play</span> <span style="cursor:pointer;color:#8ab4f8" data-act="dl">download</span> ' : '') +
       (m.media && String(m.id).indexOf('media:') !== 0 ? (mediaStored(m.id) ? '<span style="color:#7fd99a" title="The attachment is saved in WAS history">\u2714 saved</span> ' : '<span style="color:#ffd180" title="Not saved yet; view/play or download fetches it while WhatsApp\u2019s servers keep it">not saved</span> ') : '') +
       '<span style="cursor:pointer;color:#8ab4f8" data-act="copy">copy</span> ' +
       '<span style="cursor:pointer;color:#ff8a80" data-act="del">delete</span></span>' +
-      '<b><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
-      (L.canOpen ? '<span style="' + LINK + '" data-act="jump-chat" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span style="color:#999"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
+      '<b data-hl="sender" style="' + hlStyle('sender') + '"><bdi>' + esc(L.who) + '</bdi></b> \u00b7 ' +
+      (L.canOpen ? '<span data-hl="chat" style="' + LINK + ';' + hlStyle('chat') + '" data-act="jump-chat" title="Open this chat"><bdi>' + esc(L.where) + '</bdi></span>' : '<span data-hl="chat" style="color:#999;' + hlStyle('chat') + '"><bdi>' + esc(L.where) + '</bdi></span>') + '<br>' +
       (m.deletedAt ? '<b style="color:#ff8a80">Deleted ' + esc(fmt(m.deletedAt)) + '</b><br>' : '') +
       (m.editedAt ? '<b style="color:#ffd180">Edited ' + esc(fmt(m.editedAt)) + '</b><br>' : '') +
       (m.ts ? '<span style="color:#999">sent ' + esc(fmt(m.ts)) + '</span><br>' : '') +
@@ -2487,8 +2592,39 @@
     return h + '</div><div style="clear:both"></div></div>';
   }
   function virtSchedule() { if (virtRaf) return; virtRaf = requestAnimationFrame(function () { virtRaf = 0; virtUpdate(false); }); }
-  function virtUpdate(force) {
+  // Rows above the view change height once measured, and the list is rebuilt whenever new captures arrive. To keep what
+  // you are looking at still, the row at the top of the view is noted before each change and put back at the same spot
+  // after it (the browser's own scroll anchoring is off for the panel: it fought these corrections and made the list run).
+  function virtKey(m) { return m.id + '|' + ((m.versions || []).length) + (m.deletedAt ? 'd' : '') + (m.editedAt ? 'e' : ''); }
+  function virtAnchor() {
+    if (!panelEl || !virt) return null;
+    var rows = panelEl.querySelector('#was-list [data-vrows]'); if (!rows || !rows.children.length) return null;
+    var pTop = panelEl.getBoundingClientRect().top;
+    for (var k = 0; k < rows.children.length; k++) {
+      var r = rows.children[k].getBoundingClientRect();
+      if (r.bottom > pTop + 1) { var m = virt.msgs[+rows.children[k].getAttribute('data-i')]; return m ? { id: m.id, off: r.top - pTop } : null; }
+    }
+    return null;
+  }
+  function virtRestore(a) {
+    if (!a || !panelEl || !virt) return;
+    var i = virt.idx[a.id]; if (i == null) return;
+    var el = panelEl.querySelector('#was-list [data-vrows] > [data-i="' + i + '"]');
+    if (!el) {
+      var list = panelEl.querySelector('#was-list'), y = list ? list.offsetTop : 0;
+      for (var j = 0; j < i; j++) y += virt.h[j] || virt.est;
+      panelEl.scrollTop = Math.max(0, y - a.off);
+      virtUpdate(true, true);
+      el = panelEl.querySelector('#was-list [data-vrows] > [data-i="' + i + '"]'); if (!el) return;
+    }
+    var d = el.getBoundingClientRect().top - panelEl.getBoundingClientRect().top - a.off;
+    if (Math.abs(d) >= 1) panelEl.scrollTop += d;
+  }
+  function virtUpdate(force, noAnchor) {
     if (!panelEl || !virt) return;
+    // At the very end of the list the end stays the end (rows there measure smaller or larger than estimated).
+    var atEnd = panelEl.scrollTop > 0 && panelEl.scrollTop >= panelEl.scrollHeight - panelEl.clientHeight - 2;
+    var anchor = noAnchor || atEnd ? null : virtAnchor();
     var list = panelEl.querySelector('#was-list'); if (!list) return;
     var n = virt.msgs.length;
     if (!n) { list.textContent = 'No entries match. Only messages seen while the script runs are captured.'; return; }
@@ -2508,10 +2644,12 @@
     rows.innerHTML = html;
     // measure what was rendered, refine the estimate for the rest
     var kids = rows.children, sum = 0, cnt = 0;
-    for (var k = 0; k < kids.length; k++) { var hh = kids[k].offsetHeight; if (hh) { hs[start + k] = hh; sum += hh; cnt++; } }
+    for (var k = 0; k < kids.length; k++) { var hh = kids[k].offsetHeight; if (hh) { hs[start + k] = hh; virt.byKey[virtKey(virt.msgs[start + k])] = hh; sum += hh; cnt++; } }
     if (cnt) { virt.measured += cnt; virt.mSum += sum; virt.est = Math.max(40, Math.round(virt.mSum / virt.measured)); }
     var rest = 0; for (var j = end; j < n; j++) rest += hs[j] || virt.est;
     bot.style.height = rest + 'px';
+    if (atEnd) { var mx = panelEl.scrollHeight - panelEl.clientHeight; if (Math.abs(panelEl.scrollTop - mx) >= 1) panelEl.scrollTop = mx; if (end < n) virtSchedule(); }
+    else if (anchor) virtRestore(anchor);
   }
   function renderHistory() {
     if (!panelEl || !hfLoaded) return;
@@ -2527,11 +2665,14 @@
       if (dl) dl.textContent = 'Delete filtered (' + msgs.length + ')';
       var fm = panelEl.querySelector('#was-fetch-missing'), nMiss = missingMedia(msgs).length;
       if (fm) { fm.textContent = 'Fetch missing media (' + nMiss + ')'; fm.disabled = !nMiss; fm.style.opacity = nMiss ? '' : '.5'; }
-      var keepScroll = virt && virt.msgs.length && panelEl.scrollTop;
-      virt = { msgs: msgs, labels: labels, h: new Array(msgs.length), est: (virt && virt.est) || 90, measured: 0, mSum: 0, start: -1, end: -1 };
-      var list = panelEl.querySelector('#was-list'); if (list) list.textContent = '';
-      if (!keepScroll) panelEl.scrollTop = Math.min(panelEl.scrollTop, list ? list.offsetTop : 0);
-      virtUpdate(true);
+      var keepScroll = virt && virt.msgs.length && panelEl.scrollTop, anchor = keepScroll ? virtAnchor() : null;
+      var byKey = (virt && virt.byKey) || {}, idx = {}, h = new Array(msgs.length);
+      msgs.forEach(function (m, i) { idx[m.id] = i; var kh = byKey[virtKey(m)]; if (kh) h[i] = kh; });
+      virt = { msgs: msgs, labels: labels, h: h, idx: idx, byKey: byKey, est: (virt && virt.est) || 90, measured: (virt && virt.measured) || 0, mSum: (virt && virt.mSum) || 0, start: -1, end: -1 };
+      var list = panelEl.querySelector('#was-list');
+      if (!keepScroll) { if (list) list.textContent = ''; panelEl.scrollTop = Math.min(panelEl.scrollTop, list ? list.offsetTop : 0); }
+      virtUpdate(true, true);
+      if (anchor) virtRestore(anchor);
     });
   }
   // One delegated handler for every row action (rows come and go as you scroll).
@@ -2553,8 +2694,8 @@
     else if (what === 'jump-chat') jumpToChat(m.chatId);
     else if (what === 'jump-msg') { var sel = window.getSelection && window.getSelection(); if (sel && String(sel).length) return; jumpToMsg(m); }
     else if (what === 'media') mediaBlob().then(openBlob).catch(function (er) { waInfo('Media unavailable (deleted or never downloaded): ' + er.message); });
-    else if (what === 'dl') mediaBlob().then(function (b) { saveBlob(b); }).catch(function (er) { waInfo('Media unavailable: ' + er.message); });
-    else if (what === 'copy') copyRecord(m, mediaBlob);
+    else if (what === 'dl') downloadMenu(act, m, mediaBlob);
+    else if (what === 'copy') copyMenu(act, m, mediaBlob);
     else if (what === 'del') waConfirm('Delete this entry?', function () { idb.del(m.id).then(function () { return idb.delEventsFor([m.id]); }).then(renderHistory); });
   }
 
@@ -2766,7 +2907,7 @@
     var old = document.getElementById(id); if (old && old.__close) old.__close();
     var wrap = document.createElement('div');
     wrap.id = id;
-    wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:2147483647;display:flex;align-items:center;justify-content:center;gap:8px';
+    wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,' + (opts.dim != null ? opts.dim : 0.85) + ');z-index:2147483647;display:flex;align-items:center;justify-content:center;gap:8px';
     function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } }
     function close() { if (!wrap.parentNode) return; document.removeEventListener('keydown', onKey, true); wrap.remove(); if (onClose) onClose(); }
     wrap.__close = close;
@@ -2841,13 +2982,16 @@
   function openBlob(b) { if (/^audio/.test(b.type)) playBlob(b); else viewBlob(b); }
 
   // ---------- Profile photos & statuses (no "viewed" receipt) ----------
+  // WAS itself only ever fetches from WhatsApp's own servers or the page's own blob: / data: media.
+  function WA_FETCH_OK(u) { return /^(blob:|data:)/.test(String(u || '')) || /^https:\/\/([a-z0-9-]+\.)*(whatsapp\.net|whatsapp\.com)(:\d+)?\//i.test(String(u || '')); }
   function normJid(s) { s = String(s || '').trim(); if (!s) return ''; if (s.indexOf('@') > -1) return s; return s.replace(/[^\d]/g, '') + '@c.us'; }
   function profilePicBlob(jid) {
     var C = window.WPP && window.WPP.contact;
     if (!C || !C.getProfilePictureUrl) return Promise.reject(new Error('wa-js not ready'));
     return Promise.resolve(C.getProfilePictureUrl(jid, true)).then(function (url) {
       if (!url) throw new Error('no profile photo (private, not set, or not a contact)');
-      return fetch(url).then(function (r) { if (!r.ok) throw new Error('fetch ' + r.status); return r.blob(); });
+      if (!WA_FETCH_OK(url)) throw new Error('profile photo address is not WhatsApp\u2019s: not fetched');
+      return fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' }).then(function (r) { if (!r.ok) throw new Error('fetch ' + r.status); return r.blob(); });
     });
   }
   function viewProfilePic(jid) { return profilePicBlob(jid).then(viewBlob).catch(function (e) { toast('Profile photo: ' + e.message); }); }
@@ -2868,7 +3012,8 @@
   function downloadCurrentStatus() {
     var el = currentStatusMedia();
     if (!el) { toast('No status media to download (text status?)'); return; }
-    fetch(el.src).then(function (r) { return r.blob(); }).then(function (b) { saveBlob(b); toast('Status downloaded'); })
+    if (!WA_FETCH_OK(el.src)) { toast('Status media address is not WhatsApp\u2019s: not fetched'); return; }
+    fetch(el.src, { credentials: 'omit', referrerPolicy: 'no-referrer' }).then(function (r) { return r.blob(); }).then(function (b) { saveBlob(b); toast('Status downloaded'); })
       .catch(function (e) { toast('Status download failed: ' + e.message); });
   }
   // The status viewer's control bar: the ancestor of its Pause/Play button that also holds Menu/Mute/More.
@@ -2975,20 +3120,25 @@
   // Preferences (settings key 'prefs'): switches and tunables that are not capture rules.
   var PREF_LIMITS = { logMax: [50, 5000, 400], sweepMinutes: [0, 1440, 60], rescanMax: [0, 50, 10], autorunDelaySec: [0, 600, 30] };
   var CHAT_BUTTONS = ['listen', 'media', 'history', 'receipts', 'viewonce'];
+  var VO_KIND_KEYS = ['image', 'video', 'voice', 'text'];
   var AUTO_MEDIA = ['wa', 'all', 'off'];
-  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true, viewonce: true }, limits: { pin: { on: false, value: 10 }, share: { on: true, value: 100 } }, device: { on: false, browser: '', os: '', version: '' }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
+  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true, viewonce: true }, viewOnceKinds: { image: true, video: true, voice: true, text: true }, histColors: { sender: { on: true, color: '#ffd8a8' }, chat: { on: true, color: '#c3ecc3' } }, limits: { pin: { on: false, value: 10 }, share: { on: true, value: 100 } }, device: { on: false, type: '', custom: '', browser: '', os: '', version: '' }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
   function normalizePrefs(v) {
     var p = defaultPrefs(); v = v && typeof v === 'object' ? v : {};
     ['exportEmbed', 'stealthOn', 'badge', 'guardNativePlay', 'rescueDeleted'].forEach(function (k) { if (typeof v[k] === 'boolean') p[k] = v[k]; });
     if (v.chatButtons && typeof v.chatButtons === 'object') CHAT_BUTTONS.forEach(function (k) { if (typeof v.chatButtons[k] === 'boolean') p.chatButtons[k] = v.chatButtons[k]; });
     if (AUTO_MEDIA.indexOf(v.autoMedia) > -1) p.autoMedia = v.autoMedia;
+    if (v.histColors && typeof v.histColors === 'object') ['sender', 'chat'].forEach(function (k) { var x = v.histColors[k]; if (!x || typeof x !== 'object') return; if (typeof x.on === 'boolean') p.histColors[k].on = x.on; if (typeof x.color === 'string' && /^#[0-9a-f]{6}$/i.test(x.color)) p.histColors[k].color = x.color.toLowerCase(); });
+    if (v.viewOnceKinds && typeof v.viewOnceKinds === 'object') VO_KIND_KEYS.forEach(function (k) { if (typeof v.viewOnceKinds[k] === 'boolean') p.viewOnceKinds[k] = v.viewOnceKinds[k]; });
     if (v.limits && typeof v.limits === 'object') ['pin', 'share'].forEach(function (k) {
       var x = v.limits[k]; if (!x || typeof x !== 'object') return;
       if (typeof x.on === 'boolean') p.limits[k].on = x.on;
-      var n = Math.round(+x.value); if (x.value != null && x.value !== '' && isFinite(n)) p.limits[k].value = Math.max(1, Math.min(1000, n));
+      var n = Math.round(+x.value); if (x.value != null && x.value !== '' && isFinite(n)) p.limits[k].value = Math.max(k === 'pin' ? 3 : 1, Math.min(1000, n));
     });
     if (v.device && typeof v.device === 'object') {
       if (typeof v.device.on === 'boolean') p.device.on = v.device.on;
+      var dt = v.device.type === '' || v.device.type == null ? NaN : +v.device.type; if (dt >= 0 && dt <= 9 && Math.round(dt) === dt) p.device.type = dt; else if (typeof v.device.browser === 'string') p.device.type = deviceTypeFromText(v.device.browser);
+      if (typeof v.device.custom === 'string') p.device.custom = v.device.custom.trim().slice(0, 60);
       ['browser', 'os', 'version'].forEach(function (k) { if (typeof v.device[k] === 'string') p.device[k] = v.device[k].trim().slice(0, 60); });
     }
     Object.keys(PREF_LIMITS).forEach(function (k) { var L = PREF_LIMITS[k], n = Math.round(+v[k]); if (v[k] != null && v[k] !== '' && isFinite(n)) p[k] = Math.max(L[0], Math.min(L[1], n)); });
@@ -3018,7 +3168,7 @@
         exportEmbed: prefs.exportEmbed !== false,
         stealthOn: state.on, badge: state.badge, guardNativePlay: prefs.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons),
         media: { auto: prefs.autoMedia, rescueDeleted: prefs.rescueDeleted },
-        limits: JSON.parse(JSON.stringify(prefs.limits)), device: Object.assign({}, prefs.device),
+        viewOnceKinds: Object.assign({}, prefs.viewOnceKinds), histColors: JSON.parse(JSON.stringify(prefs.histColors)), limits: JSON.parse(JSON.stringify(prefs.limits)), device: Object.assign({}, prefs.device),
         advanced: { logMax: prefs.logMax, sweepMinutes: prefs.sweepMinutes, rescanMax: prefs.rescanMax, autorunDelaySec: prefs.autorunDelaySec },
         snippets: ((r && r.v) || []).map(function (x) { return { name: x.name, code: x.code, autorun: !!x.autorun, updatedAt: x.updatedAt }; })
       };
@@ -3042,6 +3192,8 @@
     if (typeof st.guardNativePlay === 'boolean' || (st.chatButtons && typeof st.chatButtons === 'object')) { prefs = normalizePrefs(Object.assign({}, prefs, { guardNativePlay: st.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons, st.chatButtons || {}) })); scheduleDecorate(); }
     if (st.media && typeof st.media === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { autoMedia: st.media.auto, rescueDeleted: st.media.rescueDeleted }));
     if (st.advanced && typeof st.advanced === 'object') { prefs = normalizePrefs(Object.assign({}, prefs, st.advanced)); applyPrefs(); }
+    if (st.histColors && typeof st.histColors === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { histColors: st.histColors }));
+    if (st.viewOnceKinds && typeof st.viewOnceKinds === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { viewOnceKinds: Object.assign({}, prefs.viewOnceKinds, st.viewOnceKinds) }));
     if (st.limits && typeof st.limits === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { limits: st.limits }));
     if (st.device && typeof st.device === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { device: st.device }));
     jobs.push(savePrefs());
@@ -3157,6 +3309,9 @@
     if (o.retentionDays != null) bits.push('keep ' + (o.retentionDays ? o.retentionDays + 'd' : 'forever'));
     if (o.maxMediaMB != null) bits.push('max ' + (o.maxMediaMB ? o.maxMediaMB + ' MB' : 'unlimited'));
     if (o.capture) { var off = CATS.filter(function (k) { return o.capture[k] === false; }); if (off.length) bits.push('no ' + off.map(function (k) { return CAT_LABELS[k].toLowerCase(); }).join('/')); }
+    if (o.rcpt) bits.push(o.rcpt === 'send' ? 'receipts sent' : 'receipts hidden');
+    if (o.typing) bits.push(o.typing === 'show' ? 'typing shown' : 'typing hidden');
+    if (o.presence) bits.push('presence ' + (o.presence === 'real' ? 'real' : 'always ' + o.presence));
     return bits.join(' \u00b7 ');
   }
   var UI_S = 'padding:5px 7px;border-radius:7px;border:1px solid #2a3942;background:#111b21;color:#e9edef;font:12px system-ui';
@@ -3212,6 +3367,45 @@
         l.appendChild(cb); l.appendChild(document.createTextNode(CAT_LABELS[k])); grid.appendChild(l);
       });
       body.appendChild(grid);
+      // Stealth for this chat / kind (not channels: nothing is sent to them)
+      var sk = t.kind || jidKind(t.key);
+      if (sk !== 'channel') {
+        var sh = document.createElement('div'); sh.style.cssText = 'color:#8696a0;margin:10px 0 2px'; sh.textContent = 'Stealth (bold = set here, others follow ' + pn + '):'; body.appendChild(sh);
+        var glob = { rcpt: state.on ? 'hidden' : 'sent', typing: state.on && (config.presence || {}).hideTyping ? 'hidden' : 'shown',
+          presence: (config.presence || {}).force === 'online' ? 'always online' : (config.presence || {}).force === 'offline' ? 'always offline' : state.on && (config.presence || {}).ghost ? 'never online from Web' : 'real' };
+        var inhTxt = function (k, map) { return inh[k] ? map[inh[k]] : glob[k]; };
+        var sel3 = function (label, field, opts, map, hintTxt) {
+          var row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:4px 0' + (o[field] ? ';font-weight:700' : '');
+          var sp = document.createElement('span'); sp.style.cssText = 'flex:1'; sp.textContent = label;
+          if (hintTxt) { var hh = document.createElement('div'); hh.style.cssText = 'color:#8696a0;font-size:11px;font-weight:400'; hh.textContent = hintTxt; sp.appendChild(hh); }
+          var sel = document.createElement('select'); sel.style.cssText = UI_S; sel.id = 'was-rule-' + field;
+          [['', 'Inherit (' + inhTxt(field, map) + ')']].concat(opts).forEach(function (p) { var op = document.createElement('option'); op.value = p[0]; op.textContent = p[1]; sel.appendChild(op); });
+          sel.value = o[field] || '';
+          sel.onchange = function () { if (sel.value) o[field] = sel.value; else delete o[field]; save(true); try { applyPresence(); scheduleDecorate(); } catch (e) {} };
+          row.appendChild(sp); row.appendChild(sel); body.appendChild(row);
+        };
+        sel3('Read / played receipts', 'rcpt', [['send', 'Send normally (not hidden)'], ['hide', 'Hide']], { send: 'sent', hide: 'hidden' });
+        if (sk !== 'status') {
+          sel3('Typing / recording indicator', 'typing', [['show', 'Show'], ['hide', 'Hide']], { show: 'shown', hide: 'hidden' });
+          sel3('Presence while ' + (t.key ? 'this chat' : 'a chat of this kind') + ' is open', 'presence', [['real', 'Real (as WhatsApp would)'], ['online', 'Always online'], ['offline', 'Always offline']],
+            { real: 'real', online: 'always online', offline: 'always offline' }, 'Your online status is one setting for your whole account, so it can only follow a chat while that chat is open.');
+        }
+      }
+    }
+    // Mark everything received in this chat as read (sends read receipts)
+    if (t.key && (jidKind(t.key) === 'dm' || jidKind(t.key) === 'group')) {
+      var mr = document.createElement('div'); mr.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid #2a3942';
+      var mrb = document.createElement('button'); mrb.id = 'was-rule-markall'; mrb.textContent = '\u2713 Mark all received as read'; mrb.style.cssText = UI_B + ';background:#128c4a;color:#fff';
+      mrb.onclick = function () {
+        chatUnread(t.key, null, null).then(function (list) {
+          if (!list.length) { toast('Nothing unread to mark in this chat'); return; }
+          waConfirm('Send read receipts for ' + list.length + ' received message' + (list.length > 1 ? 's' : '') + ' in \u201c' + plain(targetLabel(t)) + '\u201d?\n\nThe senders will see them as read.', function () {
+            bulkRead(list).then(function (r) { bulkReport('Read', r); }, function (e) { waInfo('Receipt failed: ' + (e && e.message || e)); });
+          });
+        });
+      };
+      var mrh = document.createElement('span'); mrh.style.cssText = 'color:#8696a0;font-size:11px;flex:1'; mrh.textContent = 'Everything received until now in this chat (messages WhatsApp still has a pending read receipt for, and the loaded ones).';
+      mr.appendChild(mrb); mr.appendChild(mrh); body.appendChild(mr);
     }
     var links = document.createElement('div'); links.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:10px';
     var mk = function (label, fn, extra) { var b = document.createElement('button'); b.textContent = label; b.style.cssText = UI_B + (extra || ''); b.onclick = fn; links.appendChild(b); };
@@ -3256,13 +3450,15 @@
     gs.appendChild(chk('Show the \uD83D\uDE0E badge', state.badge, 'Remembered. Double-clicking the badge also hides it. Ctrl+Alt+W always brings it back and opens WAS.', function (v) { setBadge(v); }));
     var ib = document.createElement('div'); ib.style.cssText = 'margin:6px 0 2px;color:#d1d7db'; ib.textContent = 'In-chat buttons (next to messages, and in the message bar):'; gs.appendChild(ib);
     var ibg = document.createElement('div'); ibg.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;margin:0 0 4px 22px';
-    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)'], ['viewonce', 'View once (message bar, left of the mic)']].forEach(function (p) {
+    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)']].forEach(function (p) {
       var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
       var c = document.createElement('input'); c.type = 'checkbox'; c.checked = prefs.chatButtons[p[0]] !== false;
       c.onchange = function () { var o = Object.assign({}, prefs.chatButtons); o[p[0]] = c.checked; setPref('chatButtons', o).then(function () { toast('Saved'); }); };
       l.appendChild(c); l.appendChild(document.createTextNode(p[1])); ibg.appendChild(l);
     });
     gs.appendChild(ibg);
+    gs.appendChild(renderViewOnceSettings());
+    gs.appendChild(renderHistColors());
     var ibh = document.createElement('div'); ibh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px 22px'; ibh.textContent = 'None of these is needed for stealth: WhatsApp\u2019s own player and viewer are covered by the receipt hooks and the receipt filter, and media WhatsApp downloads is saved automatically (Media capture below). Listen / View / Download open the saved copy, or fetch it if WhatsApp never downloaded it. \u2713 appears only on messages with a receipt still unsent; select several messages in WhatsApp to mark them in bulk. View once sends a photo, video, voice message or text (as an image) that opens once, to the open chat, only after you confirm.'; gs.appendChild(ibh);
     gs.appendChild(chk('Ask before WhatsApp\u2019s own play button on voice notes when the \u201cplayed\u201d receipt isn\u2019t blocked', prefs.guardNativePlay !== false, 'Only kicks in while WAS is still loading or if a WhatsApp update broke the hook; otherwise WhatsApp\u2019s player is already covered.', function (v) { setPref('guardNativePlay', v).then(function () { toast('Saved'); }); }));
     gs.appendChild(renderMediaCapture(chk));
@@ -3355,35 +3551,50 @@
     // limits
     ws.appendChild(sub('Raise WhatsApp\u2019s limits'));
     var lim = JSON.parse(JSON.stringify(prefs.limits)), lst = hint(limitsStatusText()); lst.id = 'was-limits-status';
-    [['pin', 'Pinned chats limit', 'WhatsApp\u2019s own: 3'], ['share', 'Forward / share to this many chats at once', 'WhatsApp\u2019s own: 5']].forEach(function (r) {
+    [['pin', 'Pinned chats limit', 'at least WhatsApp\u2019s own'], ['share', 'Forward / share to this many chats at once', 'WhatsApp\u2019s own: 5']].forEach(function (r) {
       var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#d1d7db';
       var cb = document.createElement('input'); cb.type = 'checkbox'; cb.id = 'was-limit-' + r[0] + '-on'; cb.checked = !!lim[r[0]].on;
       var sp = document.createElement('span'); sp.style.cssText = 'flex:1'; sp.textContent = r[1] + ' (' + r[2] + ')';
-      var inp = document.createElement('input'); inp.type = 'number'; inp.min = '1'; inp.max = '1000'; inp.id = 'was-limit-' + r[0]; inp.value = lim[r[0]].value; inp.style.cssText = UI_S + ';width:80px';
-      var save = function () { lim[r[0]] = { on: cb.checked, value: +inp.value }; setPref('limits', lim).then(function () { lst.textContent = limitsStatusText(); toast('Saved'); }); };
+      var inp = document.createElement('input'); inp.type = 'number'; inp.min = r[0] === 'pin' ? '3' : '1'; inp.max = '1000'; inp.id = 'was-limit-' + r[0]; inp.value = lim[r[0]].value; inp.style.cssText = UI_S + ';width:80px';
+      var save = function () { lim[r[0]] = { on: cb.checked, value: +inp.value }; setPref('limits', lim).then(function () { try { applyLimits(); } catch (e) {} inp.value = prefs.limits[r[0]].value; lst.textContent = limitsStatusText(); toast('Saved'); }); };
       cb.onchange = save; inp.onchange = save;
       l.appendChild(cb); l.appendChild(sp); l.appendChild(inp); ws.appendChild(l);
     });
-    ws.appendChild(hint('WAS changes the numbers WhatsApp Web reads for these limits (in this browser only). Forwarding to many chats at once is what WhatsApp\u2019s spam detection looks for and can get an account restricted. Some limits are read once at start: reload WhatsApp after changing them.'));
+    ws.appendChild(hint('In this browser only, the same way wa-js does it: forward / share changes WhatsApp Web\u2019s forward limit; pinned chats lets pins through until your number is pinned (your phone keeps WhatsApp\u2019s own limits). Forwarding to many chats at once is what WhatsApp\u2019s spam detection looks for and can get an account restricted.'));
     ws.appendChild(lst);
     // device name
-    ws.appendChild(sub('Linked-device name'));
-    var dv = Object.assign({}, prefs.device), cur = currentDeviceReport();
+    ws.appendChild(sub('Linked-device name (what your phone lists this browser as)'));
+    var dv = Object.assign({}, prefs.device); if (!dv.type && dv.browser) dv.type = deviceTypeFromText(dv.browser);
     var dl = document.createElement('label'); dl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#d1d7db';
     var dcb = document.createElement('input'); dcb.type = 'checkbox'; dcb.id = 'was-device-on'; dcb.checked = !!dv.on;
-    dl.appendChild(dcb); dl.appendChild(document.createTextNode('Report my own browser / platform / version to WhatsApp'));
+    dl.appendChild(dcb); dl.appendChild(document.createTextNode('Report my own browser / OS / version to WhatsApp'));
     ws.appendChild(dl);
     var dg = document.createElement('div'); dg.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:2px 0 4px 22px';
-    var savedMsg = 'Saved \u2014 reload WhatsApp; to change the name on your phone, also link again';
-    [['browser', 'Browser (e.g. Chrome)'], ['os', 'Platform / OS (e.g. Windows)'], ['version', 'Version (optional)']].forEach(function (f) {
+    var dsel = document.createElement('select'); dsel.id = 'was-device-type'; dsel.style.cssText = UI_S + ';width:100%';
+    [['', 'Browser: WhatsApp\u2019s own']].concat(DEVICE_TYPES.map(function (t) { return [String(t[0]), t[1]]; }), [['0', 'Custom (type your own)']]).forEach(function (p) { var op = document.createElement('option'); op.value = p[0]; op.textContent = p[1]; dsel.appendChild(op); });
+    dsel.value = dv.type === 0 ? '0' : dv.type ? String(dv.type) : '';
+    dg.appendChild(dsel);
+    var dcu = document.createElement('input'); dcu.id = 'was-device-custom'; dcu.placeholder = 'Your own name (e.g. Work laptop)'; dcu.value = dv.custom || ''; dcu.style.cssText = UI_S + ';width:100%;box-sizing:border-box;grid-column:1 / -1';
+    dcu.style.display = dsel.value === '0' ? '' : 'none';
+    dcu.onchange = function () { dv.custom = dcu.value.trim(); saveDev(); };
+    var dstat = hint(''); dstat.id = 'was-device-status';
+    var paintDev = function () {
+      var cur = currentDeviceReport(), w = cur && cur.whatsapp;
+      dstat.textContent = (cur ? 'Reported now: ' + [cur.browser, cur.os, cur.version].filter(Boolean).join(' \u00b7 ') + (w ? ' (WhatsApp\u2019s own: ' + [w.browser, w.os, w.version].filter(Boolean).join(' \u00b7 ') + ')' : '') : 'Reported now: not known yet (WhatsApp is still loading)') +
+        ' \u00b7 your setting: ' + (!dv.on ? 'off' : deviceState.applied ? 'in use' : 'NOT in use' + (deviceState.error ? ' \u2014 ' + deviceState.error : ''));
+    };
+    var saveDev = function () { setPref('device', dv).then(function () { try { applyDeviceName(); } catch (e) {} paintDev(); toast('Saved \u2014 to change the name on your phone: log out of WhatsApp Web and link it again'); }); };
+    [['os', 'OS (e.g. Windows, Mac OS)'], ['version', 'OS version (optional)']].forEach(function (f) {
       var i = document.createElement('input'); i.id = 'was-device-' + f[0]; i.placeholder = f[1]; i.value = dv[f[0]] || ''; i.style.cssText = UI_S + ';width:100%;box-sizing:border-box';
-      i.onchange = function () { dv[f[0]] = i.value; setPref('device', dv).then(function () { toast(savedMsg); }); };
+      i.onchange = function () { dv[f[0]] = i.value; saveDev(); };
       dg.appendChild(i);
     });
-    dcb.onchange = function () { dv.on = dcb.checked; setPref('device', dv).then(function () { toast(savedMsg); }); };
+    dsel.onchange = function () { dv.type = dsel.value === '' ? '' : +dsel.value; dv.browser = dsel.value ? deviceTypeName(+dsel.value) : ''; dcu.style.display = dsel.value === '0' ? '' : 'none'; saveDev(); };
+    dcb.onchange = function () { dv.on = dcb.checked; saveDev(); };
+    dg.appendChild(dcu);
     ws.appendChild(dg);
-    ws.appendChild(hint('WhatsApp Web reports this when it connects, and your phone lists linked devices by what was reported when they were linked: reload WhatsApp, then (to change the name on your phone) log out here and link again. Empty fields keep WhatsApp\u2019s own value.' +
-      (cur ? ' Reported now: ' + [cur.browser, cur.os, cur.version].filter(Boolean).join(' \u00b7 ') + '.' : '') + (deviceState.error ? ' (' + deviceState.error + ')' : '')));
+    ws.appendChild(hint('Custom: WhatsApp has no free-text browser name, so WAS sends browser type \u201cunknown\u201d with your text as the OS (the one text field WhatsApp sends); your phone should then show your text. Your phone shows what this browser reported when it was LINKED, so a change shows there only after you log out of WhatsApp Web (menu \u2192 Log out) and link it again with this on. The browser comes from WhatsApp\u2019s fixed list; the OS and version are free text. Empty fields keep WhatsApp\u2019s own values.'));
+    paintDev(); ws.appendChild(dstat);
     // privacy status
     ws.appendChild(sub('Kept from leaving'));
     var pv = hint('wa-js analytics (Google): ' + (gaBlock.configSet ? 'switched off' : 'switch not set') + ', requests ' + (gaBlock.active ? 'blocked' : 'NOT blocked') + ' \u00b7 ' + gaBlock.blocked + ' stopped this session' +
@@ -3592,7 +3803,7 @@
       box.className = 'was-root';
       box.style.cssText = 'background:#0b141a;color:#e9edef;width:520px;max-width:94vw;max-height:88vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:13px system-ui';
       box.innerHTML = '<div style="padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0">' +
-        '<b dir="auto">' + esc(L.who) + '</b> <span style="color:#8696a0" dir="auto">\u00b7 ' + esc(L.where) + '</span>' +
+        '<b dir="auto" data-hl="sender" style="' + hlStyle('sender') + '">' + esc(L.who) + '</b> <span style="color:#8696a0">\u00b7</span> <span dir="auto" data-hl="chat" style="color:#8696a0;' + hlStyle('chat') + '">' + esc(L.where) + '</span>' +
         (rec.deletedAt ? '<div style="color:#ff8a80">Deleted ' + esc(fmt(rec.deletedAt)) + '</div>' : '') +
         (rec.editedAt ? '<div style="color:#ffd180">Edited ' + esc(fmt(rec.editedAt)) + '</div>' : '') +
         (rec.ts ? '<div style="color:#8696a0">sent ' + esc(fmt(rec.ts)) + '</div>' : '') + '</div>' +
@@ -3600,13 +3811,20 @@
       overlay('wa-stealth-msg', box);
       shieldKeys(box);
       var vd = box.querySelector('#was-mh-ver');
+      var mediaKnown = false, mdGet = function () { return mediaKnown ? getBlob : null; }; // the attachment is found below (async)
       if ((rec.versions || []).some(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped' && v.text; })) {
-        var ct = uiBtn('\u29C9 Copy text', 'Copy the message text to clipboard', function () { copyText(recordAsText(rec)).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }, '#2a3942');
+        var ct = uiBtn('\u29C9 Copy\u2026', 'Choose what to copy: the attachment, all text, or one version', function () { copyMenu(ct, rec, mdGet()); }, '#2a3942'); ct.setAttribute('data-mh-copymenu', '1');
         ct.style.margin = '0 0 8px'; vd.appendChild(ct);
       }
-      (rec.versions || []).filter(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped'; }).forEach(function (v) {
-        var d = document.createElement('div'); d.style.cssText = 'border-top:1px solid #2a3942;padding:6px 0'; d.setAttribute('dir', 'auto');
-        d.textContent = v.kind + ' ' + fmt(v.at) + ': ' + String(v.text || ''); vd.appendChild(d);
+      // one row per captured version, each with its own Copy
+      (rec.versions || []).filter(function (v) { return v.kind !== 'media' && v.kind !== 'media-skipped'; }).forEach(function (v, vi) {
+        var d = document.createElement('div'); d.className = 'was-mh-item'; d.style.cssText = 'border-top:1px solid #2a3942;padding:6px 0;display:flex;gap:8px;align-items:flex-start';
+        var tx = document.createElement('div'); tx.style.cssText = 'flex:1;white-space:pre-wrap;word-break:break-word'; tx.setAttribute('dir', 'auto');
+        var hd = document.createElement('div'); hd.style.cssText = 'color:#8696a0;font-size:11px'; hd.textContent = v.kind + ' \u00b7 ' + fmt(v.at);
+        tx.appendChild(hd); tx.appendChild(document.createTextNode(String(v.text || '')));
+        var cb = uiBtn('\u29C9', 'Copy this version', function () { copyText(String(v.text || '')).then(function (ok) { toast(ok === false ? 'Copy failed' : 'Copied'); }); }, '#2a3942');
+        cb.setAttribute('data-mh-copy', String(vi)); cb.style.padding = '2px 8px';
+        d.appendChild(tx); if (v.text) d.appendChild(cb); vd.appendChild(d);
       });
       if (!vd.childNodes.length) { vd.textContent = '(no text versions captured)'; vd.style.color = '#8696a0'; }
       var md = box.querySelector('#was-mh-media');
@@ -3617,13 +3835,14 @@
         return getMediaFor(mediaId, rec, 'manual'); // stored -> WhatsApp cache -> keys -> wa-js (last resort)
       };
       var buildMedia = function () {
-        md.style.display = ''; md.textContent = '';
+        mediaKnown = true; md.style.display = ''; md.textContent = '';
         var lbl = document.createElement('div'); lbl.style.cssText = 'color:#8696a0;margin-bottom:6px';
         lbl.textContent = 'Attachment' + (waType && waType !== 'chat' ? ' (' + waType + ')' : '') + ':'; md.appendChild(lbl);
         var row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-        row.appendChild(uiBtn('View / Play', 'Open without a receipt', function () { getBlob().then(openBlob).catch(function (e) { toast('Media: ' + e.message); }); }));
-        row.appendChild(uiBtn('\u2193 Download', 'Save the file', function () { getBlob().then(function (b) { saveBlob(b); }).catch(function (e) { toast('Media: ' + e.message); }); }, '#2a3942'));
-        row.appendChild(uiBtn('\u29C9 Copy', 'Copy to clipboard', function () { copyRecord(rec, getBlob); }, '#2a3942'));
+        var bv = uiBtn('View / Play', 'Open without a receipt', function () { getBlob().then(openBlob).catch(function (e) { toast('Media: ' + e.message); }); }); bv.setAttribute('data-mh-media', 'view');
+        var bd = uiBtn('\u2193 Download', 'Save the file', function () { downloadMenu(bd, rec, getBlob); }, '#2a3942'); bd.setAttribute('data-mh-media', 'dl');
+        var bc = uiBtn('\u29C9 Copy\u2026', 'Choose what to copy: the ' + mediaWord(rec) + ' or its text', function () { copyMenu(bc, rec, getBlob); }, '#2a3942'); bc.setAttribute('data-mh-media', 'copy');
+        row.appendChild(bv); row.appendChild(bd); row.appendChild(bc);
         md.appendChild(row);
       };
       md.style.display = 'none';
@@ -3680,7 +3899,8 @@
     if (p) try { var c = getComputedStyle(p.mic).color; if (c && c !== 'rgba(0, 0, 0, 0)') color = c; } catch (e) {}
     specs.forEach(function (s) {
       var all = [].slice.call(document.querySelectorAll('[' + s[1] + ']'));
-      if (cb[s[0]] === false || !p) { if (cb[s[0]] === false) all.forEach(function (b) { b.remove(); }); return; }
+      var off = cb[s[0]] === false || (s[0] === 'viewonce' && !voAnyOn());
+      if (off || !p) { if (off) all.forEach(function (b) { b.remove(); }); return; }
       var btn = all.filter(function (b) { return b.parentElement === p.row; })[0];
       all.forEach(function (b) { if (b !== btn) b.remove(); });
       if (!btn) btn = s[2]();
@@ -3707,55 +3927,74 @@
     });
   }
   // Everything WhatsApp gives you about one person. Server lookups are the ones WhatsApp itself makes when you open
-  // their profile; they do not notify the person.
+  // their profile; they do not notify the person. wa-js's contact.get is async, and WhatsApp now files most contacts
+  // under their LID, so the contact (saved name, "in your contacts"), groups in common and blocking are each looked up
+  // under every id the person has: the one you gave, their LID and their phone number.
   function contactInfo(jid) {
     var W = window.WPP, C = W && W.contact;
     jid = normJid(jid);
     if (!jid) return Promise.reject(new Error('Enter a number, or open a 1:1 chat'));
+    if (jidKind(jid) !== 'dm') return Promise.reject(new Error('Contact info is for people (a 1:1 chat or a number), not groups or channels'));
     if (!C) return Promise.reject(new Error('wa-js contact functions unavailable'));
     var out = { jid: jid };
-    var model = null; try { model = C.get ? C.get(jid) : null; } catch (e) {}
-    if (model) {
-      out.name = model.name || null; out.pushname = model.pushname || model.notifyName || null; out.verifiedName = model.verifiedName || null;
-      out.savedContact = !!model.isMyContact; out.business = !!model.isBusiness; out.enterprise = !!model.isEnterprise;
-    }
     var jobs = {
       exists: function () { return C.queryExists(jid); },
       about: function () { return C.getStatus(jid); },
       ids: function () { return C.getPnLidEntry ? C.getPnLidEntry(jid) : null; },
       photo: function () { return C.getProfilePictureUrl(jid); },
-      groups: function () { return C.getCommonGroups(jid); },
-      blocked: function () { return W.blocklist && W.blocklist.isBlocked ? W.blocklist.isBlocked(jid) : null; },
-      lastSeen: function () { return jidKind(jid) === 'dm' ? checkLastSeen(jid) : null; }
+      lastSeen: function () { return checkLastSeen(jid); }
     };
-    var keys = Object.keys(jobs);
+    var keys = Object.keys(jobs), r = {}, cands = [jid];
+    var uniqAdd = function (x) { if (x && cands.indexOf(x) < 0) cands.push(x); };
     return Promise.all(keys.map(function (k) { return settle(jobs[k], 12000); })).then(function (rs) {
-      var r = {}; keys.forEach(function (k, i) { r[k] = rs[i]; });
-      var ex = r.exists.value;
+      keys.forEach(function (k, i) { r[k] = rs[i]; });
+      var ex = r.exists.value, ids = r.ids.value;
       out.onWhatsApp = r.exists.error ? 'unknown (' + r.exists.error + ')' : !!ex;
       if (ex) {
         if (ex.lid) out.lid = serialize(ex.lid);
+        if (ex.wid && /@c\.us$/.test(serialize(ex.wid))) out.phoneNumber = serialize(ex.wid);
         if (ex.biz != null) out.business = !!ex.biz;
+        if (ex.username) out.username = String(ex.username);
+        if (ex.bizInfo && ex.bizInfo.verifiedName && ex.bizInfo.verifiedName.name) out.verifiedName = ex.bizInfo.verifiedName.name;
         if (ex.disappearingMode) out.defaultDisappearing = ex.disappearingMode.duration ? Math.round(ex.disappearingMode.duration / 86400 * 10) / 10 + ' days' : 'off';
       }
-      var ids = r.ids.value;
       if (ids) { if (ids.phoneNumber) out.phoneNumber = serialize(ids.phoneNumber); if (ids.lid) out.lid = serialize(ids.lid); }
+      if (!out.phoneNumber && /@c\.us$/.test(jid)) out.phoneNumber = jid;
+      uniqAdd(out.lid); uniqAdd(out.phoneNumber);
+      // getStatus resolves to the about text itself (a string), or null when it is empty or not visible to you
       var ab = r.about.value;
-      out.about = r.about.error ? 'not visible (' + r.about.error + ')' : ab && ab.status != null ? String(ab.status) : 'not visible';
+      out.about = r.about.error ? 'not visible (' + r.about.error + ')' : typeof ab === 'string' && ab ? ab : ab && typeof ab === 'object' && ab.status ? String(ab.status) : 'empty or not visible';
       out.profilePhoto = r.photo.value ? 'yes' : r.photo.error ? 'not visible' : 'none or hidden';
-      var gs = r.groups.value;
-      if (Array.isArray(gs)) out.commonGroups = gs.map(function (g) { var id = serialize(g && (g.id || g)); var ch = W.chat && W.chat.get && W.chat.get(id); return (ch && (ch.formattedTitle || ch.name)) || id; });
-      if (r.blocked.value != null) out.blockedByYou = !!r.blocked.value;
       var ls = r.lastSeen.value;
       if (ls) out.lastSeen = ls.online ? 'online now' : ls.lastSeen ? fmt(ls.lastSeen) : 'not visible';
+      return Promise.all(cands.map(function (c) { return settle(function () { return C.get(c); }, 5000); }));
+    }).then(function (ms) {
+      var models = ms.map(function (x) { return x.value; }).filter(function (m) { return m && typeof m === 'object'; });
+      var ec = (r.ids.value && r.ids.value.contact) || {};
+      var pick = function (k) { for (var i = 0; i < models.length; i++) if (models[i][k]) return models[i][k]; return ec[k] || null; };
+      out.name = pick('name'); out.pushname = pick('pushname') || pick('notifyName');
+      if (!out.verifiedName) out.verifiedName = pick('verifiedName');
+      out.savedContact = models.some(function (m) { return !!m.isMyContact; }) || !!ec.name;
+      if (out.business == null) out.business = models.some(function (m) { return !!m.isBusiness; }) || !!ec.isBusiness;
+      out.enterprise = models.some(function (m) { return !!m.isEnterprise; }) || !!ec.isEnterprise;
+      try { if (W.blocklist && W.blocklist.isBlocked) out.blockedByYou = cands.some(function (c) { try { return !!W.blocklist.isBlocked(c); } catch (e) { return false; } }); } catch (e) {}
+      // groups in common: wa-js finds the contact by the id given and returns nothing when that misses, so try each id
+      var tryGroups = function (i) {
+        if (i >= cands.length) return Promise.resolve([]);
+        return settle(function () { return C.getCommonGroups(cands[i]); }, 8000).then(function (g) { return Array.isArray(g.value) && g.value.length ? g.value : tryGroups(i + 1); });
+      };
+      return tryGroups(0);
+    }).then(function (gs) {
+      out.commonGroups = gs.map(function (g) { var id = serialize(g && (g.id || g)), ch = null; try { ch = W.chat && W.chat.get && W.chat.get(id); } catch (e) {} return { id: id, name: (ch && (ch.formattedTitle || ch.name)) || id }; });
+      if (!out.commonGroups.length) out.commonGroups = 'none';
       // platforms seen on their recent messages (loaded in WhatsApp Web)
-      var alt = [jid, out.lid, out.phoneNumber].filter(Boolean), counts = {}, latest = null;
+      var counts = {}, latest = null;
       try {
         var store = W.whatsapp && W.whatsapp.MsgStore;
         (store && store.getModelsArray ? store.getModelsArray() : []).forEach(function (m) {
           if (!m || !m.id || m.id.fromMe) return;
           var from = serialize(m.author || m.id.participant || m.id.remote);
-          if (alt.indexOf(from) < 0) return;
+          if (cands.indexOf(from) < 0) return;
           var pf = platformOfMsgId(m.id.id || serialize(m.id));
           counts[pf] = (counts[pf] || 0) + 1;
           if (!latest || (m.t || 0) > latest.t) latest = { t: m.t || 0, platform: pf };
@@ -3764,7 +4003,7 @@
       out.platform = latest ? latest.platform + ' (their newest loaded message, ' + fmt(latest.t * 1000) + ')' : 'unknown (no message from them is loaded)';
       if (Object.keys(counts).length) out.platformsSeen = counts;
       if (W.contact.getBusinessProfile && out.business) {
-        return settle(function () { return W.contact.getBusinessProfile(jid); }, 12000).then(function (b) {
+        return settle(function () { return W.contact.getBusinessProfile(out.phoneNumber || jid); }, 12000).then(function (b) {
           var v = b.value;
           if (v) out.businessProfile = { description: v.description || null, category: (v.categories || []).map(function (c) { return c.localized_display_name || c.id; }).join(', ') || null,
             website: (v.website || []).join(' ') || null, email: v.email || null, address: v.address || null };
@@ -3774,26 +4013,78 @@
       return out;
     });
   }
-  var INFO_LABELS = [['name', 'Saved name'], ['pushname', 'Their WhatsApp name'], ['verifiedName', 'Verified business name'], ['phoneNumber', 'Phone number id'], ['lid', 'LID'],
+  // A typed phone number -> chat id: +, spaces, dashes and brackets dropped, a leading 00 removed; a number that starts
+  // with a single 0 is a local number and needs its country code.
+  // Start a chat with any number / wa.me link. Checked on WhatsApp first; opening it sends nothing to the person.
+  function startChat(raw) {
+    var pj = infoJidFromInput(raw);
+    if (pj.error) return Promise.reject(new Error(pj.error));
+    if (!pj.jid) return Promise.reject(new Error('Type a number or paste a wa.me link'));
+    if (jidKind(pj.jid) !== 'dm') return Promise.reject(new Error('That is not a phone number'));
+    var W = window.WPP;
+    if (!W || !W.contact || !W.chat || typeof W.chat.openChatBottom !== 'function') return Promise.reject(new Error('wa-js is not ready yet'));
+    return Promise.resolve(W.contact.queryExists(pj.jid)).then(function (ex) {
+      if (!ex) throw new Error('+' + pj.jid.replace(/@.*/, '') + ' is not on WhatsApp');
+      var wid = serialize(ex.wid) || pj.jid;
+      return new Promise(function (res, rej) { guardedOpen(function () { Promise.resolve(W.chat.openChatBottom(wid)).then(function () { res(wid); }, rej); }); });
+    });
+  }
+  function showStartChat() {
+    var box = document.createElement('div'); box.className = 'was-root';
+    box.style.cssText = 'background:#0b141a;color:#e9edef;width:440px;max-width:95vw;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+    box.innerHTML = '<div style="padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b>Start a chat</b></div>' +
+      '<div style="padding:12px;display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:6px"><input id="was-start-num" placeholder="+972 50-330-0122, 972503300122 or https://wa.me/972503300122" style="' + UI_S + ';flex:1">' +
+      '<button id="was-start-go" style="' + UI_B + ';background:#128c4a;color:#fff">Open</button></div>' +
+      '<div style="color:#8696a0;font-size:11px">With the country code: +, spaces, dashes, brackets and 00 are fine; wa.me and \u2026?phone= links too. Checked on WhatsApp first; nothing is sent until you write.</div>' +
+      '<div id="was-start-err" style="color:#ff8a8a;white-space:pre-wrap"></div></div>';
+    var w = overlay('wa-stealth-startchat', box, null, { dim: 0.45 }); shieldKeys(box);
+    var inp = box.querySelector('#was-start-num'), err = box.querySelector('#was-start-err'), go = box.querySelector('#was-start-go');
+    var run = function () {
+      err.textContent = ''; go.disabled = true; go.style.opacity = '.5';
+      startChat(inp.value).then(function () { if (w.__close) w.__close(); toast('Chat opened'); }, function (e) { err.textContent = String(e && e.message || e); })
+        .then(function () { go.disabled = false; go.style.opacity = ''; });
+    };
+    go.onclick = run;
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); run(); } });
+    setTimeout(function () { try { inp.focus(); } catch (e) {} }, 0);
+    return w;
+  }
+  function infoJidFromInput(v) {
+    v = String(v == null ? '' : v).trim();
+    if (!v) return { jid: '' };
+    // links: wa.me/972…, api.whatsapp.com/send?phone=972…, whatsapp://send?phone=972…, web.whatsapp.com/send?phone=…
+    var dv = v; try { dv = decodeURIComponent(v.replace(/\+(?=\d)/g, '%2B')); } catch (e) {}
+    var lm = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/\+?([\d\s().-]+)/i.exec(dv) || /[?&]phone=\+?([\d\s().-]+)/i.exec(dv);
+    if (lm) v = '+' + lm[1];
+    else if (/^(https?:|whatsapp:)/i.test(v)) return { error: 'That link has no phone number (use a wa.me/\u2026 or \u2026?phone=\u2026 link)' };
+    if (/@/.test(v)) return { jid: normJid(v) };
+    var d = v.replace(/[^\d+]/g, '');
+    if (/^\+/.test(d)) d = d.slice(1); else if (/^00/.test(d)) d = d.slice(2); else if (/^0/.test(d)) return { error: 'Add the country code: e.g. 972 50\u2026 instead of 050\u2026' };
+    d = d.replace(/\D/g, '');
+    if (d.length < 7 || d.length > 15) return { error: 'That doesn\u2019t look like a phone number (7\u201315 digits with the country code)' };
+    return { jid: d + '@c.us' };
+  }
+  var INFO_LABELS = [['name', 'Saved name'], ['pushname', 'Their WhatsApp name'], ['username', 'WhatsApp username'], ['verifiedName', 'Verified business name'], ['phoneNumber', 'Phone number id'], ['lid', 'LID'],
     ['onWhatsApp', 'On WhatsApp'], ['platform', 'Platform'], ['platformsSeen', 'Platforms on loaded messages'], ['lastSeen', 'Last seen'], ['about', 'About'],
     ['profilePhoto', 'Profile photo'], ['business', 'Business account'], ['enterprise', 'Enterprise'], ['businessProfile', 'Business profile'],
     ['defaultDisappearing', 'Default disappearing messages'], ['commonGroups', 'Groups in common'], ['savedContact', 'In your contacts'], ['blockedByYou', 'Blocked by you'], ['jid', 'Chat id']];
   function showContactInfo(jid) {
-    jid = normJid(jid);
-    if (!jid) { var ac = activeChatInfo(); jid = ac && jidKind(ac.id) === 'dm' ? ac.id : ''; }
+    jid = String(jid == null ? '' : jid).trim();
+    if (!jid) { var ac = activeChatInfo(); jid = ac ? ac.id : ''; }
     var box = document.createElement('div'); box.className = 'was-root';
     box.style.cssText = 'background:#0b141a;color:#e9edef;width:520px;max-width:95vw;max-height:90vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
     box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b style="flex:1">Contact info</b></div>' +
       '<div style="display:flex;gap:6px;padding:12px 12px 0"><input id="was-info-jid" placeholder="Number (with country code) or name@lid" style="' + UI_S + ';flex:1">' +
       '<button id="was-info-go" style="' + UI_B + ';background:#128c4a;color:#fff">Look up</button></div>' +
       '<div id="was-info-body" style="padding:12px"></div>';
-    var w = overlay('wa-stealth-info', box);
+    var w = overlay('wa-stealth-info', box, null, { dim: 0.45 }); // lighter: a group opened from here shows behind
     shieldKeys(box);
     var body = box.querySelector('#was-info-body'), jin = box.querySelector('#was-info-jid'), seq = 0;
-    function look(j) {
-      j = normJid(j);
+    function look(raw) {
+      var pj = infoJidFromInput(raw), j = pj.jid;
+      if (pj.error) { body.innerHTML = '<div style="color:#ff8a8a">' + esc(pj.error) + '</div>'; return; }
       if (!j) { body.innerHTML = '<div style="color:#8696a0">Type a number above, or open a 1:1 chat and press Info again.</div>'; return; }
-      jin.value = j.replace(/@c\.us$/, '');
+      jin.value = /@c\.us$/.test(j) ? '+' + j.replace(/@c\.us$/, '') : j;
       var my = ++seq;
       body.innerHTML = '<div style="color:#8696a0">Looking up ' + esc(personText(j)) + '\u2026</div>';
       contactInfo(j).then(function (info) {
@@ -3810,7 +4101,17 @@
           else if (typeof v === 'object') v = Object.keys(v).filter(function (k) { return v[k] != null; }).map(function (k) { return k + ': ' + v[k]; }).join(' \u00b7 ');
           var tr = document.createElement('tr'); tr.setAttribute('data-info', l[0]);
           var a = document.createElement('td'); a.style.cssText = 'color:#8696a0;padding:3px 8px 3px 0;vertical-align:top;white-space:nowrap'; a.textContent = l[1];
-          var b = document.createElement('td'); b.style.cssText = 'padding:3px 0;word-break:break-word'; b.setAttribute('dir', 'auto'); b.textContent = String(v);
+          var b = document.createElement('td'); b.style.cssText = 'padding:3px 0;word-break:break-word'; b.setAttribute('dir', 'auto');
+          if (l[0] === 'commonGroups' && Array.isArray(info.commonGroups)) {
+            // one group per line, each a link that opens it in WhatsApp; this window stays open
+            info.commonGroups.forEach(function (g, gi) {
+              var d = document.createElement('div'); d.setAttribute('data-group', g.id); d.setAttribute('dir', 'auto'); d.title = 'Open this group (this window stays open)';
+              d.style.cssText = 'cursor:pointer;color:#8ab4f8;text-decoration:underline dotted;padding:2px 0' + (gi ? ';border-top:1px solid #2a3942' : '');
+              d.textContent = g.name;
+              d.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); jumpToChat(g.id); });
+              b.appendChild(d);
+            });
+          } else b.textContent = String(v);
           tr.appendChild(a); tr.appendChild(b); tb.appendChild(tr);
         });
         body.appendChild(tb);
@@ -3828,102 +4129,149 @@
 
 
   // ---------- WhatsApp limits (pinned chats, forward / share) ----------
-  // WhatsApp Web reads its limits through getABPropConfigValue(name). WAS wraps that function in WhatsApp's own module
-  // (as wa-js does for the settings it changes) and, for names that are clearly a pinned-chat or forward / share limit
-  // and hold a number, returns your value. Every name it changes is recorded, so Settings shows whether it took effect.
-  var abState = { installed: false, error: null, seen: {}, overridden: {} };
-  var AB_RULES = {
-    pin: function (n) { return /pin/i.test(n) && /(chat|thread)/i.test(n) && /(limit|max|count|cap)/i.test(n); },
-    share: function (n) { return /(forward|multicast|share)/i.test(n) && /(limit|max|cap|count)/i.test(n) && !/(score|frequent|freq|threshold|time|ttl|size|byte|mb|duration|ms|sec)/i.test(n); }
-  };
-  function abDecide(name, v) {
-    var n = String(name);
-    if (!abState.seen[n]) abState.seen[n] = { value: v, count: 0 };
-    abState.seen[n].count++; abState.seen[n].value = v;
-    if (typeof v !== 'number') return v;
-    var L = prefs.limits || {};
-    for (var k in AB_RULES) {
-      if (!AB_RULES[k](n)) continue;
-      var c = L[k];
-      if (c && c.on && typeof c.value === 'number') { abState.overridden[n] = { kind: k, whatsapp: v, now: c.value }; return c.value; }
-      delete abState.overridden[n];
-      return v;
-    }
-    return v;
+  // The same two places wa-js 4.8.6 itself changes for conn.setLimit('maxShare' / 'unlimitedPin'):
+  //  - forward / share: WhatsApp's ServerPropsConstants.MULTICAST_LIMIT_GLOBAL (how many chats one forward may go to);
+  //  - pinned chats: WhatsApp refuses a pin when getNumChatsPinned() has reached its limit (3). WAS wraps that function
+  //    in WhatsApp's own module (as wa-js does) and, while fewer than your number are pinned, answers 1, so the pin goes
+  //    through; from your number on it answers the real count and WhatsApp's own refusal applies.
+  var limState = { pin: { wrapped: false, error: null, checks: 0, allowed: 0, lastReal: null }, share: { orig: undefined, set: false, error: null, now: null } };
+  function wrapWaFunction(name, make) {
+    var W = window.WPP, wa = W && W.whatsapp, fn = null, map = wa && wa._moduleIdMap, L = W && W.loader;
+    try { fn = wa && wa.functions && wa.functions[name]; } catch (e) {}
+    if (typeof fn !== 'function') return { error: 'WhatsApp\u2019s ' + name + ' was not found' };
+    if (fn.__waStealth) return { ok: true };
+    if (!map || !L || typeof L.loadModule !== 'function') return { error: 'wa-js module access unavailable' };
+    var id = map.get(fn); if (id == null) return { error: name + ': its module was not found' };
+    var mod = L.loadModule(id), holder = null, key = null;
+    [mod, mod && mod.default].forEach(function (o) {
+      if (!o || holder) return;
+      try { Object.keys(o).forEach(function (k) { if (!holder) { var v; try { v = o[k]; } catch (e) {} if (v === fn) { holder = o; key = k; } } }); } catch (e) {}
+    });
+    if (!holder) return { error: name + ' is not on its module' };
+    var orig = holder[key], wrapped = make(orig);
+    wrapped.__waStealth = true;
+    holder[key] = wrapped;
+    if (holder[key] !== wrapped) return { error: name + ' could not be replaced' };
+    try { map.set(wrapped, id); } catch (e) {}
+    log('WhatsApp ' + name + ' wrapped (module ' + id + ')');
+    return { ok: true };
   }
-  function installAbOverride() {
-    if (abState.installed) return true;
+  function pinCount(real) {
+    var c = (prefs.limits || {}).pin;
+    if (!c || !c.on || typeof real !== 'number') return real;
+    limState.pin.checks++; limState.pin.lastReal = real;
+    if (real < c.value) { limState.pin.allowed++; return Math.min(real, 1); }
+    return real;
+  }
+  function applyLimits() {
+    var W = window.WPP, wa = W && W.whatsapp;
+    if (!limState.pin.wrapped) {
+      var r = wrapWaFunction('getNumChatsPinned', function (orig) { return function () { var v = orig.apply(this, arguments); try { return pinCount(v); } catch (e) { return v; } }; });
+      limState.pin.wrapped = !!r.ok; limState.pin.error = r.ok ? null : r.error;
+    }
+    var sh = limState.share, c = (prefs.limits || {}).share, K = null;
+    try { K = wa && wa.ServerPropsConstants; } catch (e) {}
+    if (!K || typeof K !== 'object') { sh.error = 'WhatsApp\u2019s ServerPropsConstants was not found'; return; }
     try {
-      var W = window.WPP, wa = W && W.whatsapp, fn = wa && wa.functions && wa.functions.getABPropConfigValue, map = wa && wa._moduleIdMap, L = W && W.loader;
-      if (typeof fn !== 'function' || !map || !L || typeof L.loadModule !== 'function') { abState.error = 'WhatsApp\u2019s settings function was not found'; return false; }
-      var id = map.get(fn); if (id == null) { abState.error = 'its module was not found'; return false; }
-      var mod = L.loadModule(id), holder = null, key = null;
-      [mod, mod && mod.default].forEach(function (o) {
-        if (!o || holder) return;
-        try { Object.keys(o).forEach(function (k) { if (!holder) { var v; try { v = o[k]; } catch (e) {} if (v === fn) { holder = o; key = k; } } }); } catch (e) {}
-      });
-      if (!holder && mod && typeof mod.getABPropConfigValue === 'function') { holder = mod; key = 'getABPropConfigValue'; }
-      if (!holder) { abState.error = 'the function is not on its module'; return false; }
-      var orig = holder[key];
-      var wrapped = function (name) { var v = orig.apply(this, arguments); try { return abDecide(name, v); } catch (e) { return v; } };
-      wrapped.__waStealth = true;
-      holder[key] = wrapped;
-      if (holder[key] !== wrapped) { abState.error = 'the function could not be replaced'; return false; }
-      try { map.set(wrapped, id); } catch (e) {}
-      abState.installed = true; abState.error = null;
-      log('WhatsApp limits: settings lookup wrapped (module ' + id + ')');
-      return true;
-    } catch (e) { abState.error = String(e && e.message || e); return false; }
+      if (sh.orig === undefined) sh.orig = K.MULTICAST_LIMIT_GLOBAL;
+      var want = c && c.on ? c.value : sh.orig;
+      if (K.MULTICAST_LIMIT_GLOBAL !== want) {
+        try { K.MULTICAST_LIMIT_GLOBAL = want; } catch (e) {}
+        if (K.MULTICAST_LIMIT_GLOBAL !== want) try { Object.defineProperty(K, 'MULTICAST_LIMIT_GLOBAL', { value: want, writable: true, configurable: true, enumerable: true }); } catch (e) {}
+      }
+      sh.now = K.MULTICAST_LIMIT_GLOBAL; sh.set = !!(c && c.on) && sh.now === want; sh.error = c && c.on && sh.now !== want ? 'WhatsApp did not accept the new value' : null;
+    } catch (e) { sh.error = String(e && e.message || e); }
   }
   function limitsStatusText() {
-    if (!abState.installed) return 'Not active yet' + (abState.error ? ': ' + abState.error : ' (WhatsApp is still loading)');
-    var ov = Object.keys(abState.overridden), L = prefs.limits || {};
-    var parts = ['pin', 'share'].map(function (k) {
-      var names = ov.filter(function (n) { return abState.overridden[n].kind === k; });
-      var label = k === 'pin' ? 'Pinned chats' : 'Forward / share';
-      if (!L[k] || !L[k].on) return label + ': off';
-      return names.length ? label + ': ' + names.map(function (n) { return n + ' ' + abState.overridden[n].whatsapp + ' \u2192 ' + abState.overridden[n].now; }).join(', ')
-        : label + ': WhatsApp has not asked for this limit yet (pin a chat / open Forward, then reopen Settings; a reload may be needed)';
-    });
-    return parts.join(' \u00b7 ');
+    var L = prefs.limits || {}, p = limState.pin, sh = limState.share;
+    var pin = !L.pin || !L.pin.on ? 'Pinned chats: off' : p.wrapped ? 'Pinned chats: up to ' + L.pin.value + ' (active' + (p.lastReal != null ? ', ' + p.lastReal + ' pinned now' : '') + ')'
+      : 'Pinned chats: not active yet' + (p.error ? ' (' + p.error + ')' : ' (WhatsApp is still loading)');
+    var share = !L.share || !L.share.on ? 'Forward / share: off' + (sh.orig != null ? ' (WhatsApp\u2019s ' + sh.orig + ')' : '')
+      : sh.set ? 'Forward / share: ' + sh.now + ' chats (WhatsApp\u2019s ' + sh.orig + ')' : 'Forward / share: not active yet' + (sh.error ? ' (' + sh.error + ')' : ' (WhatsApp is still loading)');
+    return pin + ' \u00b7 ' + share;
   }
+  setInterval(function () { try { if (state.wppReady) applyLimits(); } catch (e) {} }, 60000);
 
-  // ---------- Linked-device name (what WhatsApp Web reports as its browser / OS / version) ----------
-  // WhatsApp Web describes itself from one module's info() (the one wa-js changes for its deviceName option). WAS wraps
-  // that info() when WhatsApp loads, before it connects. Your phone lists linked devices by what was reported when they
-  // were linked, so a change shows there after you link again.
-  var deviceState = { applied: false, error: null, reported: null };
+  // ---------- Linked-device name (what WhatsApp Web tells your phone it is when it is linked) ----------
+  // Current WhatsApp Web builds (checked live, Dec 2026): the browser goes to the phone as a type number from a fixed list
+  // (WAWebCompanionRegClientUtils.getCompanionWebClientFromBrowser, 1 = Chrome) and the OS / version from WAWebUA.UA
+  // (os "mac os", osVersion). The older info() module that wa-js's deviceName option changes no longer exists there; it
+  // is still used where present. Your phone keeps what was reported when this browser was linked: log out and link again.
+  var DEVICE_TYPES = [[1, 'Google Chrome'], [2, 'Firefox'], [3, 'Internet Explorer'], [4, 'Opera'], [5, 'Safari'], [6, 'Microsoft Edge'], [7, 'Desktop'], [8, 'iPad'], [9, 'Android tablet']];
+  function deviceTypeName(n) { if (+n === 0 && n !== '' && n != null) return 'Custom'; var t = DEVICE_TYPES.filter(function (x) { return x[0] === +n; })[0]; return t ? t[1] : n == null || n === '' ? '' : 'type ' + n; }
+  function deviceTypeFromText(t) {
+    t = String(t || '').toLowerCase();
+    var m = [[/edge/, 6], [/chrom/, 1], [/firefox/, 2], [/safari/, 5], [/opera/, 4], [/explorer|\bie\b/, 3], [/desktop/, 7], [/ipad/, 8], [/android/, 9]].filter(function (x) { return x[0].test(t); })[0];
+    return m ? m[1] : '';
+  }
+  var deviceState = { applied: false, error: null, mode: '', orig: null };
   function deviceCfg() {
     var d = prefsLoadedOnce ? prefs.device : null;
     if (!d) try { d = JSON.parse(localStorage.getItem('was.device') || 'null'); } catch (e) {}
-    return d && typeof d === 'object' ? d : { on: false };
+    d = d && typeof d === 'object' ? d : { on: false };
+    if (d.type == null || d.type === '') d = Object.assign({}, d, { type: deviceTypeFromText(d.browser) });
+    return d;
+  }
+  function waReq(name) {
+    var fns = [window.require, window.WPP && window.WPP.loader && window.WPP.loader.moduleRequire];
+    for (var i = 0; i < fns.length; i++) { if (typeof fns[i] !== 'function') continue; try { var m = fns[i](name); if (m && typeof m === 'object') return m; } catch (e) {} }
+    return null;
   }
   function applyDeviceName() {
+    var c = deviceCfg();
     try {
+      var UAm = waReq('WAWebUA'), Cm = waReq('WAWebCompanionRegClientUtils'), UA = UAm && UAm.UA;
+      if (UA && Cm && typeof Cm.getCompanionWebClientFromBrowser === 'function') {
+        var o = deviceState.orig;
+        if (!o) {
+          var g = Cm.getCompanionWebClientFromBrowser; g = g.__wasOrig || g;
+          o = deviceState.orig = { os: UA.os, osVersion: UA.osVersion, fn: g, dp: Cm.DEVICE_PLATFORM, type: (function () { try { return g(); } catch (e) { return null; } })() };
+        }
+        // Custom: browser type 0 (unknown) and your text as the OS, the one free-text field WhatsApp sends
+        var custom = c.on && c.type === 0 && c.custom ? String(c.custom) : '';
+        var type = c.on && c.type ? +c.type : custom ? 0 : null;
+        if (type != null) { var w = function () { return type; }; w.__wasOrig = o.fn; w.__waStealth = true; Cm.getCompanionWebClientFromBrowser = w; Cm.DEVICE_PLATFORM = String(type); }
+        else { Cm.getCompanionWebClientFromBrowser = o.fn; Cm.DEVICE_PLATFORM = o.dp; }
+        UA.os = custom || (c.on && c.os ? String(c.os) : o.os);
+        UA.osVersion = c.on && c.version ? String(c.version) : o.osVersion;
+        deviceState.mode = 'ua'; deviceState.applied = true; deviceState.error = null;
+        return true;
+      }
+      // older builds: the info() module wa-js's deviceName option changes
       var L = window.WPP && window.WPP.loader;
-      if (!L || typeof L.search !== 'function') { deviceState.error = 'wa-js loader unavailable'; return false; }
-      var m = L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; });
-      if (!m) { deviceState.error = 'WhatsApp\u2019s device-info module was not found'; return false; }
+      var m = L && typeof L.search === 'function' ? L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; }) : null;
+      if (!m) { deviceState.error = 'WhatsApp\u2019s device modules were not found yet'; return false; }
       var D = m.default, orig = D.info.__wasOrig || D.info;
       var wrapped = function () {
-        var base = orig.apply(this, arguments), c = deviceCfg();
-        if (!c.on || !base || typeof base !== 'object') return base;
-        var o = Object.assign({}, base);
-        if (c.browser) o.name = String(c.browser);
-        if (c.os) o.os = String(c.os);
-        if (c.version) o.version = String(c.version);
-        return o;
+        var base = orig.apply(this, arguments), cc = deviceCfg();
+        if (!cc.on || !base || typeof base !== 'object') return base;
+        var x = Object.assign({}, base);
+        if (cc.type === 0 && cc.custom) x.name = String(cc.custom); else if (cc.type) x.name = deviceTypeName(cc.type); else if (cc.browser) x.name = String(cc.browser);
+        if (cc.os) x.os = String(cc.os);
+        if (cc.version) x.version = String(cc.version);
+        return x;
       };
       wrapped.__wasOrig = orig; wrapped.__waStealth = true;
       D.info = wrapped;
-      deviceState.applied = D.info === wrapped; deviceState.error = deviceState.applied ? null : 'info() could not be replaced';
-      try { var r = orig.call(D); deviceState.reported = { browser: r && r.name, os: r && r.os, version: r && r.version }; } catch (e) {}
+      deviceState.mode = 'info'; deviceState.applied = D.info === wrapped; deviceState.error = deviceState.applied ? null : 'info() could not be replaced';
       return deviceState.applied;
     } catch (e) { deviceState.error = String(e && e.message || e); return false; }
   }
-  function currentDeviceReport() { try { var L = window.WPP && window.WPP.loader, m = L && L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; }); var r = m && m.default.info(); return r ? { browser: r.name, os: r.os, version: r.version } : null; } catch (e) { return null; } }
-  // WhatsApp asks info() while it connects, right after wa-js injects: wrap it then (WAS runs before that).
+  // What WhatsApp Web would report right now (with WAS's setting applied, if it is on).
+  function currentDeviceReport() {
+    try {
+      var UAm = waReq('WAWebUA'), Cm = waReq('WAWebCompanionRegClientUtils');
+      if (UAm && UAm.UA && Cm && typeof Cm.getCompanionWebClientFromBrowser === 'function') {
+        var t = Cm.getCompanionWebClientFromBrowser();
+        return { type: t, browser: deviceTypeName(t), os: UAm.UA.os, version: UAm.UA.osVersion, whatsapp: deviceState.orig ? { browser: deviceTypeName(deviceState.orig.type), os: deviceState.orig.os, version: deviceState.orig.osVersion } : null };
+      }
+      var L = window.WPP && window.WPP.loader, m = L && L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; });
+      var r = m && m.default.info(); return r ? { browser: r.name, os: r.os, version: r.version } : null;
+    } catch (e) { return null; }
+  }
+  // Apply as soon as WhatsApp's modules exist (before it links / connects), and again when wa-js reports ready.
   try { if (window.WPP && window.WPP.loader && typeof window.WPP.loader.onInjected === 'function') window.WPP.loader.onInjected(function () { applyDeviceName(); }); } catch (e) {}
+  (function deviceEarly() { var n = 0, t = setInterval(function () { n++; if ((deviceState.applied && deviceState.mode === 'ua') || n > 240) { clearInterval(t); return; } if (window.WPP && window.WPP.loader) applyDeviceName(); }, 500); })();
 
   // ----- View once: photo / video / voice message / text (as an image), sent to the open chat -----
   // WhatsApp's view once covers photos, videos and voice messages. wa-js sendFileMessage passes isViewOnce only for an
@@ -4078,6 +4426,7 @@
   function sendViewOnce(chatId, kind, file, caption) {
     var W = window.WPP;
     if (!VO_KINDS[kind]) return Promise.reject(new Error('Unknown view once kind: ' + kind));
+    if (!voKindOn(kind)) return Promise.reject(new Error(VO_KIND_LABELS[kind] + ' as view once are switched off in Settings'));
     if (!W || !W.chat || typeof W.chat.sendFileMessage !== 'function') return Promise.reject(new Error('wa-js sendFileMessage is unavailable'));
     var opts = voSendOptions(kind, caption);
     return Promise.resolve(W.chat.sendFileMessage(chatId, file, opts)).then(function (r) {
@@ -4088,6 +4437,52 @@
       };
       return new Promise(function (res) { setTimeout(function () { res(check()); }, 400); });
     }).then(function (info) { log('sent view once', kind, chatId, info); return info; });
+  }
+  // View once: one switch for the message-bar button, one per kind. A kind that is off has no tab in the dialog and is
+  // refused if chosen, pasted, dropped or sent through the API.
+  function voOn() { return (prefs.chatButtons || {}).viewonce !== false; }
+  function voKindOn(k) { return voOn() && (prefs.viewOnceKinds || {})[k] !== false; }
+  function voAnyOn() { return VO_KIND_KEYS.some(voKindOn); }
+  var VO_KIND_LABELS = { image: 'Photos', video: 'Videos', voice: 'Voice messages', text: 'Text (sent as an image)' };
+  function renderHistColors() {
+    var wrap = document.createElement('div'); wrap.id = 'was-hl-settings'; wrap.style.cssText = 'margin:6px 0 4px';
+    var t = document.createElement('div'); t.style.cssText = 'color:#d1d7db'; t.textContent = 'History colours:'; wrap.appendChild(t);
+    var g = document.createElement('div'); g.style.cssText = 'display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin:2px 0 0 22px';
+    var hc = JSON.parse(JSON.stringify(prefs.histColors));
+    var save = function () { setPref('histColors', hc).then(function () { try { if (virt) virtUpdate(true); } catch (e) {} toast('Saved'); }); };
+    [['sender', 'Sender'], ['chat', 'Chat / group']].forEach(function (r) {
+      var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
+      var c = document.createElement('input'); c.type = 'checkbox'; c.id = 'was-hl-' + r[0] + '-on'; c.checked = hc[r[0]].on;
+      var col = document.createElement('input'); col.type = 'color'; col.id = 'was-hl-' + r[0]; col.value = hc[r[0]].color; col.style.cssText = 'width:34px;height:22px;padding:0;border:1px solid #3b4a54;background:none;cursor:pointer';
+      var ex = document.createElement('span'); ex.textContent = r[1]; ex.setAttribute('data-hl', r[0]);
+      var paint = function () { ex.style.cssText = hc[r[0]].on ? 'background:' + hc[r[0]].color + ';color:#1b1b1b;border-radius:4px;padding:0 4px' : ''; };
+      c.onchange = function () { hc[r[0]].on = c.checked; paint(); save(); };
+      col.oninput = function () { hc[r[0]].color = col.value; paint(); };
+      col.onchange = function () { hc[r[0]].color = col.value; paint(); save(); };
+      paint(); l.appendChild(c); l.appendChild(ex); l.appendChild(col); g.appendChild(l);
+    });
+    g.appendChild(uiBtn('Default colours', 'Light orange sender, light green chat', function () { hc = JSON.parse(JSON.stringify(HL_DEFAULTS)); ['sender', 'chat'].forEach(function (k) { wrap.querySelector('#was-hl-' + k).value = hc[k].color; wrap.querySelector('#was-hl-' + k + '-on').checked = true; }); setPref('histColors', hc).then(function () { var n = renderHistColors(); wrap.replaceWith(n); try { if (virt) virtUpdate(true); } catch (e) {} toast('Saved'); }); }, '#2a3942'));
+    wrap.appendChild(g);
+    return wrap;
+  }
+  function renderViewOnceSettings() {
+    var wrap = document.createElement('div'); wrap.id = 'was-vo-settings'; wrap.style.cssText = 'margin:6px 0 4px';
+    var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
+    var m = document.createElement('input'); m.type = 'checkbox'; m.id = 'was-vo-on'; m.checked = voOn();
+    l.appendChild(m); l.appendChild(document.createTextNode('View once button in the message bar (left of the mic)')); wrap.appendChild(l);
+    var g = document.createElement('div'); g.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;margin:2px 0 0 22px';
+    var kcs = {};
+    VO_KIND_KEYS.forEach(function (k) {
+      var kl = document.createElement('label'); kl.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
+      var c = document.createElement('input'); c.type = 'checkbox'; c.id = 'was-vo-kind-' + k; c.checked = (prefs.viewOnceKinds || {})[k] !== false; kcs[k] = c;
+      c.onchange = function () { var o = Object.assign({}, prefs.viewOnceKinds); o[k] = c.checked; setPref('viewOnceKinds', o).then(function () { try { ensureComposerBtns(); } catch (e) {} toast('Saved'); }); };
+      kl.appendChild(c); kl.appendChild(document.createTextNode(VO_KIND_LABELS[k])); g.appendChild(kl);
+    });
+    var sync = function () { VO_KIND_KEYS.forEach(function (k) { kcs[k].disabled = !m.checked; kcs[k].parentNode.style.opacity = m.checked ? '' : '.5'; }); };
+    m.onchange = function () { var o = Object.assign({}, prefs.chatButtons); o.viewonce = m.checked; sync(); setPref('chatButtons', o).then(function () { try { ensureComposerBtns(); } catch (e) {} toast('Saved'); }); };
+    sync(); wrap.appendChild(g);
+    var h = document.createElement('div'); h.style.cssText = 'color:#8696a0;font-size:11px;margin:2px 0 0 22px'; h.textContent = 'With every kind switched off the button is hidden too.'; wrap.appendChild(h);
+    return wrap;
   }
   function makeVoBtn() {
     var b = document.createElement('button');
@@ -4101,6 +4496,7 @@
     return b;
   }
   function showViewOnce(startKind) {
+    if (!voAnyOn()) { waInfo('View once is switched off in Settings (WAS \u2192 Settings \u2192 View once).'); return null; }
     var box = document.createElement('div'); box.className = 'was-root';
     box.style.cssText = 'background:#0b141a;color:#e9edef;width:560px;max-width:95vw;max-height:92vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
     box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="display:flex">' + VO_ICON + '</span><b style="flex:1">View once</b></div>' +
@@ -4112,16 +4508,20 @@
     // tabs
     var tabs = document.createElement('div'); tabs.style.cssText = 'display:flex;gap:6px';
     var panes = {}, tabBtns = {};
-    [['media', 'Photo / video'], ['voice', 'Voice message'], ['text', 'Text']].forEach(function (t) {
+    var mediaLabel = voKindOn('image') && voKindOn('video') ? 'Photo / video' : voKindOn('image') ? 'Photo' : 'Video';
+    [['media', mediaLabel, voKindOn('image') || voKindOn('video')], ['voice', 'Voice message', voKindOn('voice')], ['text', 'Text', voKindOn('text')]].forEach(function (t) {
+      if (!t[2]) return;
       var b = mkb(t[1], function () { select(t[0]); }); b.id = 'was-vo-tab-' + t[0]; tabBtns[t[0]] = b; tabs.appendChild(b);
       var p = document.createElement('div'); p.id = 'was-vo-pane-' + t[0]; p.style.cssText = 'display:none;flex-direction:column;gap:8px'; panes[t[0]] = p;
     });
     body.appendChild(tabs);
     Object.keys(panes).forEach(function (k) { body.appendChild(panes[k]); });
+    var mkPane = function () { var d = document.createElement('div'); d.style.display = 'none'; return d; };
+    ['media', 'voice', 'text'].forEach(function (k) { if (!panes[k]) panes[k] = mkPane(); });
 
     // media pane
-    var mFile = document.createElement('input'); mFile.type = 'file'; mFile.accept = 'image/*,video/*'; mFile.id = 'was-vo-file'; mFile.style.display = 'none';
-    var mPick = mkb('Choose photo or video\u2026', function () { mFile.click(); }); mPick.id = 'was-vo-pick';
+    var mFile = document.createElement('input'); mFile.type = 'file'; mFile.accept = [voKindOn('image') ? 'image/*' : '', voKindOn('video') ? 'video/*' : ''].filter(Boolean).join(','); mFile.id = 'was-vo-file'; mFile.style.display = 'none';
+    var mPick = mkb('Choose ' + mediaLabel.toLowerCase().replace(' / ', ' or ') + '\u2026', function () { mFile.click(); }); mPick.id = 'was-vo-pick';
     var mPrev = document.createElement('div'); mPrev.id = 'was-vo-mprev'; mPrev.style.cssText = 'min-height:40px;display:flex;justify-content:center;background:#111b21;border-radius:8px;padding:6px';
     var mInfo = hint(''); mInfo.id = 'was-vo-minfo';
     var mCap = document.createElement('input'); mCap.id = 'was-vo-caption'; mCap.placeholder = 'Caption (optional)'; mCap.dir = 'auto'; mCap.style.cssText = UI_S + ';width:100%;box-sizing:border-box';
@@ -4159,6 +4559,7 @@
       err.textContent = '';
       var k = voKindOf(f);
       if (k !== 'image' && k !== 'video') { err.textContent = 'Choose a photo or a video (view once covers those, plus voice messages and text).'; return; }
+      if (!voKindOn(k)) { err.textContent = (k === 'image' ? 'Photos' : 'Videos') + ' as view once are switched off in Settings.'; return; }
       media = { kind: k, file: f };
       mPrev.innerHTML = '';
       var el = document.createElement(k === 'image' ? 'img' : 'video'); el.src = keep(URL.createObjectURL(f)); el.style.cssText = 'max-width:100%;max-height:240px;border-radius:6px';
@@ -4225,7 +4626,8 @@
     var takeFile = function (files) {
       var f = files && files[0]; if (!f) return false;
       var k = voKindOf(f);
-      if (k === 'voice') { select('voice'); setVoice(f, f.name || 'Audio file'); } else { select('media'); setMedia(f); }
+      if (k === 'voice') { if (!voKindOn('voice')) { err.textContent = 'Voice messages as view once are switched off in Settings.'; return true; } select('voice'); setVoice(f, f.name || 'Audio file'); }
+      else { if (tabBtns.media) select('media'); setMedia(f); }
       return true;
     };
     box.addEventListener('paste', function (e) { e.stopPropagation(); if (e.clipboardData && e.clipboardData.files && e.clipboardData.files.length && takeFile(e.clipboardData.files)) e.preventDefault(); }, true);
@@ -4239,12 +4641,14 @@
     });
     shieldKeys(box);
     function close() { if (w.__close) w.__close(); }
-    select(startKind && panes[startKind] ? startKind : 'media');
+    var first = ['media', 'voice', 'text'].filter(function (k) { return !!tabBtns[k]; });
+    select(startKind && tabBtns[startKind] ? startKind : first[0]);
     return w;
   }
 
 
   function decorate() {
+    try { presenceChatCheck(); } catch (e) {}
     // Voice notes and media: decided from WhatsApp's message data first, page markup as a fallback.
     // Which buttons appear follows Settings > General > In-chat buttons.
     var cb = prefs.chatButtons || {};
@@ -4256,8 +4660,9 @@
       if (kind !== 'audio' || !cb.listen) drop('Listen');
       if (kind !== 'media' || !cb.media) { drop('View'); drop('Download'); }
       if (kind) { var mdl = msgModel(id); if (mdl) watchModel(mdl); } // media WhatsApp already has -> history
-      // \u2713 receipts: only while stealth is on, only when something is still unsent for this message.
-      var av = state.on && cb.receipts !== false ? rcptAvail(id) : null;
+      // \u2713 receipts: only while something is still unsent for this message (read / played receipts WhatsApp itself
+      // sends, where the rules let it, mark it sent and the button goes).
+      var av = cb.receipts !== false ? rcptAvail(id) : null;
       if (av && (av.read || av.played)) {
         var rt = 'Send a receipt for this message: ' + [av.read && 'read', av.played && 'played'].filter(Boolean).join(' / ');
         var ex = node.querySelector('[data-was="\u2713"]');
@@ -4339,6 +4744,9 @@
           return b;
         }
         grp.appendChild(hbtn('\uD83D\uDE0E Photo', 'View / download this chat\u2019s profile photo (no receipts)', function (j) { profilePicBlob(j).then(function (bl) { viewBlob(bl); }).catch(function (err) { toast('Profile photo: ' + err.message); }); }));
+        var ib = hbtn('\u24D8', 'Contact info: names, ids, platform, about, business, groups in common (no receipts, not notified)', function (j) { showContactInfo(j); });
+        ib.setAttribute('data-was-hdr-info', '1'); ib.style.fontSize = '13px'; ib.style.padding = '1px 9px';
+        grp.appendChild(ib);
         grp.appendChild(hbtn('\uD83D\uDE0E', 'Per-chat WAS capture settings (retention, size, what to record)', function (j) { showChatOverride(j); }));
         header.insertBefore(grp, header.firstChild);
       }
@@ -4854,7 +5262,7 @@
       fn: { recordMessage: recordMessage, recordEdit: recordEdit, recordRevoke: recordRevoke, idb: idb, tx: tx, filterRecords: filterRecords, recordFlags: recordFlags,
         entryViews: entryViews, buildXlsx: buildXlsx, buildHtml: buildHtml, buildMarkdown: buildMarkdown, unzipEntries: unzipEntries, crc32: crc32, exportAs: exportAs,
         exportRecords: exportRecords, chatRecords: chatRecords, planPrune: planPrune, pruneRetention: pruneRetention, importHistory: importHistory, importConfig: importConfig,
-        parseConfigInput: parseConfigInput, toggleIgnore: toggleIgnore, isIgnored: isIgnored, recCfg: recCfg, effCfg: effCfg, kindCfg: kindCfg, captureAllowed: captureAllowed,
+        parseConfigInput: parseConfigInput, toggleIgnore: toggleIgnore, isIgnored: isIgnored, recCfg: recCfg, effCfg: effCfg, kindCfg: kindCfg, captureAllowed: captureAllowed, stealthOf: stealthOf, rcptHiddenFor: rcptHiddenFor, typingHiddenFor: typingHiddenFor, presenceMode: presenceMode, chatUnread: chatUnread, markChatAllRead: markChatAllRead,
         normalizeConfig: normalizeConfig, loadConfig: loadConfig, saveConfig: saveConfig, showPanel: showPanel, renderHistory: renderHistory, showSettingsPanel: showSettingsPanel,
         showChatOverride: showChatOverride, showKindOverride: showKindOverride, showStatusPanel: showStatusPanel, dataURLToBlob: dataURLToBlob, keyLabel: keyLabel,
         jidKind: jidKind, recordKind: recordKind, recordKey: recordKey, msgCategory: msgCategory, layerSummary: layerSummary, selfTest: selfTest, setPresence: setPresence,
@@ -4862,12 +5270,12 @@
         waHookCount: waHookCount, presHookCount: presHookCount, filterSummary: filterSummary, exportConfig: exportConfig, collectSettings: collectSettings,
         applySettings: applySettings, configImportSummary: configImportSummary, normalizePrefs: normalizePrefs, setPref: setPref,
         decorate: decorate, rebuildHistIdx: rebuildHistIdx, histFlags: histFlags, placeButtons: placeButtons, msgMediaKind: msgMediaKind, playedHooked: playedHooked, showMessageHistory: showMessageHistory,
-        composerParts: composerParts, voKindOf: voKindOf, voSendOptions: voSendOptions, voTextImage: voTextImage, audioToVoiceOgg: audioToVoiceOgg, sendViewOnce: sendViewOnce, showViewOnce: showViewOnce, activeChatInfo: activeChatInfo,
-        ensureComposerBtns: ensureComposerBtns, lpLeak: lpLeak, gaBlock: gaBlock, abDecide: abDecide, abState: abState, installAbOverride: installAbOverride, limitsStatusText: limitsStatusText, applyDeviceName: applyDeviceName, deviceState: deviceState, currentDeviceReport: currentDeviceReport, contactInfo: contactInfo, showContactInfo: showContactInfo, platformOfMsgId: platformOfMsgId, applyPresence: applyPresence, isMeJid: isMeJid, isSelfTarget: isSelfTarget, setMeIds: function (a) { meCache = { at: Date.now() + 1e12, ids: (a || []).slice() }; },
+        composerParts: composerParts, voKindOf: voKindOf, voKindOn: voKindOn, voAnyOn: voAnyOn, voSendOptions: voSendOptions, voTextImage: voTextImage, audioToVoiceOgg: audioToVoiceOgg, sendViewOnce: sendViewOnce, showViewOnce: showViewOnce, activeChatInfo: activeChatInfo,
+        ensureComposerBtns: ensureComposerBtns, lpLeak: lpLeak, gaBlock: gaBlock, limState: limState, applyLimits: applyLimits, deviceTypeFromText: deviceTypeFromText, pinCount: pinCount, limitsStatusText: limitsStatusText, applyDeviceName: applyDeviceName, deviceState: deviceState, currentDeviceReport: currentDeviceReport, contactInfo: contactInfo, infoJidFromInput: infoJidFromInput, startChat: startChat, showStartChat: showStartChat, showContactInfo: showContactInfo, platformOfMsgId: platformOfMsgId, applyPresence: applyPresence, isMeJid: isMeJid, isSelfTarget: isSelfTarget, setMeIds: function (a) { meCache = { at: Date.now() + 1e12, ids: (a || []).slice() }; },
         onStanza: onStanza, receiptDecision: receiptDecision, nodeWith: nodeWith, rcptAvail: rcptAvail, bulkRead: bulkRead, bulkPlayed: bulkPlayed, sendOwnReceipt: sendOwnReceipt,
         selectedMsgNodes: selectedMsgNodes, updateSelBar: updateSelBar, waJid: waJid, storeMedia: storeMedia, getMediaFor: getMediaFor, fetchByKeys: fetchByKeys, decryptMedia: decryptMedia, encryptMedia: encryptMedia,
         mediaKeysOf: mediaKeysOf, onWaMediaPut: onWaMediaPut, grabResolved: grabResolved, watchModel: watchModel, rescueMedia: rescueMedia, missingMedia: missingMedia, fetchMissing: fetchMissing,
-        mediaStored: mediaStored, bytesToB64: bytesToB64, setMediaFetcher: function (f) { var o = mediaFetcher; mediaFetcher = f || function (url) { return fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }; return o; } },
+        mediaStored: mediaStored, bytesToB64: bytesToB64, WA_FETCH_OK: WA_FETCH_OK, setMediaFetcher: function (f) { var o = mediaFetcher; mediaFetcher = f || function (url) { return fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }; return o; } },
       rcpt: { get stats() { return rcpt; }, get state() { return rcptState; }, get tpl() { return rcptTpl; }, get pending() { return pendingRows; }, get outbound() { return outbound; }, reset: function () { rcptState = {}; rcptTpl = {}; rcptTplOrder = []; pendingRows = {}; rcptAllowUntil = {}; outbound.total = 0; outbound.sends = 0; outbound.byTag = {}; outbound.recent = []; } },
       get mediaIdx() { return mediaIdx; },
       get histIdx() { return histIdx; },
@@ -4980,7 +5388,7 @@
           spoof: { visibilityState: document.visibilityState, hidden: document.hidden } },
         linkPreviewServers: { blockActive: !!lpLeak.active, configCleared: !!lpLeak.configCleared, blocked: lpLeak.blocked, hosts: Object.assign({}, lpLeak.hosts), error: lpLeak.error || '' },
         analytics: { blockActive: !!gaBlock.active, configOff: !!(window.WPPConfig && window.WPPConfig.disableGoogleAnalytics), blocked: gaBlock.blocked, hosts: Object.assign({}, gaBlock.hosts), error: gaBlock.error || '' },
-        waLimits: { installed: abState.installed, error: abState.error, overridden: JSON.parse(JSON.stringify(abState.overridden)), settings: JSON.parse(JSON.stringify(prefs.limits)), namesSeen: Object.keys(abState.seen).length },
+        waLimits: { status: limitsStatusText(), state: JSON.parse(JSON.stringify(limState)), settings: JSON.parse(JSON.stringify(prefs.limits)) },
         device: { settings: Object.assign({}, prefs.device), applied: deviceState.applied, error: deviceState.error, reportedNow: currentDeviceReport() },
         presenceForce: (config.presence || {}).force || 'none',
         receipts: { filterActive: rcptFilterActive(), stanzaSender: !!state.stanzaSend, pendingReadQuery: !!state.pendingRead, seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten), ownChatKnown: meIds().length > 0, ownChatPassed: rcpt.selfPassed || 0,
@@ -5424,7 +5832,7 @@
     }, true);
   }
 
-  var decorateTimer = null;
+  var decorateTimer = null, composerRaf = 0;
   function observe() {
     if (!document.body) { setTimeout(observe, 500); return; }
     updateBadge(); decorate(); domScan();
@@ -5437,6 +5845,9 @@
         return nodes.length > 0 && nodes.every(function (n) { return n.nodeType === 1 && (n.matches(OUR_SEL) || isOurs(n)); });
       });
       if (ours) return;
+      // The message bar is re-rendered as you type (the mic turns into Send and back): put the view-once button back on
+      // the next frame, not after the debounced decorate below, which waits for 800 ms without changes.
+      if (!composerRaf) composerRaf = requestAnimationFrame(function () { composerRaf = 0; try { ensureComposerBtns(); } catch (e) {} });
       clearTimeout(decorateTimer);
       decorateTimer = setTimeout(function () { try { decorate(); domScan(); } catch (e) { logE('decorate error', e); } }, 800);
     }).observe(document.body, { childList: true, subtree: true });
@@ -5572,9 +5983,10 @@
     me: function () { return meIds().slice(); },
     viewOnce: function (kind) { return showViewOnce(kind); },
     // Contact info for a number / chat id (empty = the open 1:1 chat). info(jid, true) returns the data without a dialog.
+    startChat: function (num) { return num ? startChat(num) : showStartChat(); },
     info: function (jid, dataOnly) { return dataOnly ? contactInfo(jid || (activeChatInfo() || {}).id) : showContactInfo(jid); },
     // WhatsApp limits: what WAS overrides, and every settings name WhatsApp asked for (to see what a limit is called).
-    waLimits: function () { return { status: limitsStatusText(), overridden: JSON.parse(JSON.stringify(abState.overridden)), seen: JSON.parse(JSON.stringify(abState.seen)) }; },
+    waLimits: function () { try { applyLimits(); } catch (e) {} return { status: limitsStatusText(), state: JSON.parse(JSON.stringify(limState)), settings: JSON.parse(JSON.stringify(prefs.limits)) }; },
     markRead: function (ids) { return bulkRead([].concat(ids).map(rcptAvail).filter(Boolean)); },
     markPlayed: function (ids) { return bulkPlayed([].concat(ids).map(rcptAvail).filter(Boolean)); },
     fetchMedia: function (messageId) { var f = fullId(messageId) || messageId; return idb.get(f).then(function (r) { return getMediaFor(f, r, 'manual'); }); },
