@@ -11,10 +11,10 @@
  */
 (function () {
   'use strict';
-  var BUNDLE_VERSION = '1.10.0';
+  var BUNDLE_VERSION = '1.14.0';
   var SUITES = [
     ['live', 'Live: hooks & loader'], ['rules', 'Rules engine'], ['migration', 'Legacy migration'], ['capture', 'Capture'],
-    ['panel', 'History panel & list'], ['exports', 'Exports'], ['io', 'Imports / exports'], ['prune', 'Pruning'], ['settings', 'Settings & status UI'], ['chat', 'Chat buttons & play guard'], ['receipts', 'Receipts: read / played, own chat'], ['media', 'Media capture & download keys'], ['compose', 'Stylized text (message bar)'], ['card', 'Link card & preview-server block']
+    ['panel', 'History panel & list'], ['exports', 'Exports'], ['io', 'Imports / exports'], ['prune', 'Pruning'], ['settings', 'Settings & status UI'], ['chat', 'Chat buttons & play guard'], ['receipts', 'Receipts: read / played, own chat'], ['media', 'Media capture & download keys'], ['viewonce', 'View once (message bar)'], ['walimits', 'Presence force, info, limits, device, analytics'], ['previews', 'Link-preview servers blocked']
   ];
 
   // Synthetic chats only: these jids never belong to real people.
@@ -100,7 +100,7 @@
         var pres = kit.state.hookRefs.filter(function (h) { return h.path.indexOf('PRES.') === 0; });
         t.check('presence hooks attached (online + typing)', pres.length >= 2 || !(W && W.isFullReady), pres.map(function (h) { return h.path + '.' + h.name; }));
         var pb = kit.state.presenceBlocked, pc = 0, p = kit.config.presence;
-        pres.forEach(function (h) { var key = h.path === 'PRES.online' ? 'ghost' : 'hideTyping'; if (st.on && p[key]) { try { var r = h.obj[h.name](); pc++; if (r && r.catch) r.catch(function () {}); } catch (e) {} } });
+        pres.forEach(function (h) { if (h.name === 'markUnavailable') return; var key = h.path === 'PRES.online' ? 'ghost' : 'hideTyping'; if (st.on && p[key] && p.force !== 'online') { try { var r = h.obj[h.name](); pc++; if (r && r.catch) r.catch(function () {}); } catch (e) {} } });
         t.check('presence wrappers block when their setting is on (' + pc + ' called)', kit.state.presenceBlocked - pb === pc, { pb: pb, after: kit.state.presenceBlocked });
         kit.state.presenceBlocked = pb;
         // Gate mechanism on a fake object (never touches WhatsApp).
@@ -824,154 +824,152 @@
       } },
 
 
-      // ---------------------------------------------------------------- compose (stylized text) ----------------------------------------------------------------
-      compose: { run: function (t) {
+      // ---------------------------------------------------------------- view once ----------------------------------------------------------------
+      viewonce: { run: function (t) {
         var live = !!document.querySelector('#main footer div[contenteditable="true"]');
-        var fx = null;
-        // quoteImage through WAS's wrapper
-        var a = fn.styRender('Hello *bold* _it_ `c`\n- one\n> \u05e9\u05dc\u05d5\u05dd', '', 1, {}), b2 = fn.styRender('Hello', 'Erez', 2, {});
-        t.check('renderer: PNG data URLs, preset 1 and 2 differ', /^data:image\/png;base64,/.test(a) && /^data:image\/png;base64,/.test(b2) && a !== b2);
-        t.check('empty heading -> quoteImage default name; preset 1 is the default', a === fn.quoteImage('Hello *bold* _it_ `c`\n- one\n> \u05e9\u05dc\u05d5\u05dd', undefined, { preset: 1 }));
-        t.check('overrides pass through (preset 2 + accent teal + Infinity rows)', fn.styRender('x', '', 2, { accent: 'teal', maxRows: 'Infinity' }) === fn.quoteImage('x', undefined, { preset: 2, accent: 'teal', maxRows: Infinity }));
-        var e1 = ''; try { fn.styRender('x', '', 0, {}); } catch (e) { e1 = e.message; }
-        var e2 = ''; try { fn.styRender('x', '', 0, { bg: '#fff' }); } catch (e) { e2 = e.message; }
-        t.check('preset None: nothing set -> "choose a preset", partial -> lists what is missing', /preset/i.test(e1) && /Missing:/.test(e2), [e1, e2]);
-        var e3 = ''; try { fn.styRender('x', '', 1, { radius: '-2' }); } catch (e) { e3 = e.message; }
-        t.check('invalid value: quoteImage\u2019s own message', /Invalid size for radius/.test(e3), e3);
-        var ns = fn.normalizeStyled({ preset: 7, opts: { bg: '#fff', evil: 'x', radius: '' }, heading: 5 });
-        t.check('saved options are cleaned (bad preset -> 1, unknown keys and empty values dropped)', ns.preset === 1 && ns.opts.bg === '#fff' && !('evil' in ns.opts) && !('radius' in ns.opts) && ns.heading === '', ns);
-        if (!live) {
-          fx = document.createElement('div'); fx.id = 'main'; fx.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:62px;opacity:.01';
-          fx.innerHTML = '<footer><div style="display:flex;align-items:center;padding:10px"><div><button aria-label="Attach" style="width:40px;height:40px"><span data-icon="plus"></span></button></div>' +
-            '<div class="pill" style="flex:1"><div><div contenteditable="true" role="textbox" data-tab="10" style="min-height:20px"></div></div></div>' +
-            '<div class="m"><button aria-label="Voice message" style="width:40px;height:40px"><span data-icon="ptt"></span></button></div></div></footer>';
-          document.body.appendChild(fx);
-        }
-        fn.decorate();
-        var p = fn.composerParts(), btn = document.querySelector('[data-was-sty]');
-        t.check('message bar found (box + mic)' + (live ? ' \u2014 your real one' : ''), !!p, live ? 'live' : 'fixture');
-        if (!p) { if (fx) fx.remove(); return; }
-        if (kit.prefs.chatButtons.styled === false) { t.note('stylized-text button is switched off in Settings; placement checks skipped'); }
-        else {
-          var prevB = btn && btn.previousElementSibling;
-          t.check('button sits right after the message box (or the link card), left of the mic and every other icon on that side', !!btn && btn.parentElement === p.row && (prevB === p.inputCell || (prevB && prevB.hasAttribute('data-was-card') && prevB.previousElementSibling === p.inputCell)));
-          var r = btn.getBoundingClientRect(), hits = [].filter.call(p.foot.querySelectorAll('button, [role="button"], [data-icon]'), function (x) { if (x === btn || btn.contains(x) || x.closest('[data-was-card]')) return false; var c = x.getBoundingClientRect(); return c.width && r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom; });
-          t.check('button overlaps no WhatsApp icon', hits.length === 0, hits.map(function (x) { return x.getAttribute('aria-label') || x.getAttribute('data-icon'); }));
-          t.check('exactly one button', document.querySelectorAll('[data-was-sty]').length === 1);
-        }
-        return fn.setPref('chatButtons', Object.assign({}, kit.prefs.chatButtons, { styled: false })).then(function () {
-          fn.decorate(); t.check('switch off -> removed', !document.querySelector('[data-was-sty]'));
-          return fn.setPref('chatButtons', Object.assign({}, kit.prefs.chatButtons, { styled: true }));
-        }).then(function () {
-          fn.decorate(); t.check('switch on -> back', !!document.querySelector('[data-was-sty]'));
-          fn.setPref('styledText', { preset: 2, opts: { accent: 'teal' }, heading: 'Erez' });
-          document.querySelector('[data-was-sty]').click();
-          return t.waitFor(function () { return document.getElementById('wa-stealth-styled'); }, 2000);
-        }).then(function (dlg) {
-          t.check('button opens the dialog', !!dlg);
-          if (!dlg) return;
-          var q = function (sel) { return dlg.querySelector(sel); };
-          t.check('dialog: heading, text, collapsed-or-open Advanced, presets 1 / 2 / none', !!q('#was-sty-heading') && !!q('#was-sty-text') && !!q('#was-sty-adv') &&
-            [].map.call(dlg.querySelectorAll('#was-sty-preset option'), function (o) { return o.value; }).join() === '1,2,0');
-          t.check('remembered preset / options / heading are shown', q('#was-sty-preset').value === '2' && q('[data-sty-key="accent"]').value === 'teal' && q('#was-sty-heading').value === 'Erez' && q('#was-sty-adv').open === true);
-          t.check('Add to draft disabled until there is text', q('#was-sty-insert').disabled === true);
-          var ta = q('#was-sty-text'); ta.value = 'Hi *there*'; ta.dispatchEvent(new Event('input', { bubbles: true }));
-          return t.sleep(350).then(function () {
-            t.check('live preview renders the exact quoteImage() output', q('#was-sty-img').src === fn.quoteImage('Hi *there*', 'Erez', { preset: 2, accent: 'teal' }) && q('#was-sty-insert').disabled === false);
-            var sel = q('#was-sty-preset'); sel.value = '0'; sel.dispatchEvent(new Event('change'));
-            return t.sleep(200);
-          }).then(function () {
-            t.check('None: required fields marked, error shown, Add disabled', /Missing|preset/i.test(q('#was-sty-err').textContent) && q('#was-sty-insert').disabled === true &&
-              [].filter.call(dlg.querySelectorAll('[data-sty-label]'), function (x) { return /\*$/.test(x.textContent); }).length === 21);
-            [].filter.call(dlg.querySelectorAll('#was-sty-adv button'), function (x) { return x.textContent === 'Fill from preset 1'; })[0].click();
-            return t.sleep(250);
-          }).then(function () {
-            t.check('None after "Fill from preset 1": renders', !q('#was-sty-err').textContent && q('#was-sty-insert').disabled === false, q('#was-sty-err').textContent);
-            var ev = 0, h = function () { ev++; }; document.addEventListener('keydown', h);
-            ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true })); document.removeEventListener('keydown', h);
-            t.check('typing in the dialog never reaches WhatsApp', ev === 0);
-            if (live) { t.note('live page: "Add to draft" not exercised (it would paste into your real message box)'); dlg.__close(); return; }
-            var got = [], inp = p.input, onPaste = function (e) { var f = e.clipboardData && e.clipboardData.files[0]; got.push(f && { type: f.type, size: f.size });
-              var ed = document.createElement('div'); ed.id = 'was-test-editor'; ed.innerHTML = '<div contenteditable="true"></div>'; document.body.appendChild(ed); };
-            inp.addEventListener('paste', onPaste);
-            q('#was-sty-insert').click();
-            return t.waitFor(function () { return got.length && !document.getElementById('wa-stealth-styled'); }, 3000).then(function () {
-              inp.removeEventListener('paste', onPaste); var ed = document.getElementById('was-test-editor'); if (ed) ed.remove();
-              t.check('Add to draft: exactly one PNG pasted into the message box, dialog closed', got.length === 1 && got[0].type === 'image/png' && got[0].size > 200, got);
-              t.check('options remembered after use (now None + filled values)', kit.prefs.styledText.preset === 0 && kit.prefs.styledText.opts.maxWidth === '563', kit.prefs.styledText);
-            });
+        // what wa-js needs to keep view once: an explicit type, isPtt for audio, and never mark the chat read
+        var oi = fn.voSendOptions('image', ' hi '), ov = fn.voSendOptions('video'), oa = fn.voSendOptions('voice'), ot = fn.voSendOptions('text', 'ignored');
+        t.check('send options: explicit type, isViewOnce, markIsRead false (wa-js\u2019s default would mark the chat read)', [oi, ov, oa, ot].every(function (o) { return o.isViewOnce === true && o.markIsRead === false && ['image', 'video', 'audio'].indexOf(o.type) > -1; }), [oi, ov, oa, ot]);
+        t.check('voice = audio + isPtt (wa-js keeps view once for audio only as a voice message); text = image; caption only when typed', oa.type === 'audio' && oa.isPtt === true && ot.type === 'image' && ot.caption === undefined && oi.caption === 'hi' && ov.caption === undefined, [oa, ot, oi]);
+        t.check('kinds: photo / video / audio recognised, documents not', fn.voKindOf({ type: 'image/jpeg' }) === 'image' && fn.voKindOf({ type: 'video/mp4' }) === 'video' && fn.voKindOf({ type: 'audio/mpeg' }) === 'voice' && fn.voKindOf({ type: 'application/pdf' }) === null);
+        // the Ogg Opus encoder, on a generated 1 s tone (no network, nothing sent)
+        var rate = 48000, n = rate, ctxOk = typeof OfflineAudioContext !== 'undefined';
+        var wav = (function () {
+          var b = new ArrayBuffer(44 + n * 2), d = new DataView(b), w = function (o, s2) { for (var i = 0; i < s2.length; i++) d.setUint8(o + i, s2.charCodeAt(i)); };
+          w(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, rate, true); d.setUint32(28, rate * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); w(36, 'data'); d.setUint32(40, n * 2, true);
+          for (var i = 0; i < n; i++) d.setInt16(44 + i * 2, Math.round(Math.sin(2 * Math.PI * 440 * i / rate) * 12000), true);
+          return new Blob([b], { type: 'audio/wav' });
+        })();
+        var enc = typeof AudioEncoder === 'undefined' || !ctxOk ? Promise.resolve(null) : fn.audioToVoiceOgg(wav).then(function (v) { return v.blob.arrayBuffer().then(function (ab) { return { v: v, u: new Uint8Array(ab) }; }); });
+        var textP = fn.voTextImage('Hello\n\u05e9\u05dc\u05d5\u05dd').then(function (f) { return new Promise(function (res) { var i = new Image(); i.onload = function () { res({ f: f, w: i.naturalWidth, h: i.naturalHeight }); }; i.src = URL.createObjectURL(f); }); });
+        return enc.then(function (r) {
+          if (!r) { t.note('no WebCodecs Opus encoder in this browser: voice messages cannot be made here'); return; }
+          var u = r.u, str = function (o, l) { return String.fromCharCode.apply(null, u.subarray(o, o + l)); };
+          // walk the Ogg pages and check every CRC
+          var crcT = []; for (var i = 0; i < 256; i++) { var c = i << 24; for (var j = 0; j < 8; j++) c = (c & 0x80000000) ? ((c << 1) ^ 0x04c11db7) >>> 0 : (c << 1) >>> 0; crcT[i] = c >>> 0; }
+          var off = 0, pages = 0, badCrc = 0, lastGran = 0, flagsFirst = -1, flagsLast = -1;
+          while (off < u.length) {
+            if (str(off, 4) !== 'OggS') { badCrc++; break; }
+            var nseg = u[off + 26], len = 27 + nseg; for (var k = 0; k < nseg; k++) len += u[off + 27 + k];
+            var pg = u.slice(off, off + len), stored = new DataView(pg.buffer).getUint32(22, true); pg[22] = pg[23] = pg[24] = pg[25] = 0;
+            var crc = 0; for (var q = 0; q < pg.length; q++) crc = ((crc << 8) ^ crcT[((crc >>> 24) ^ pg[q]) & 0xff]) >>> 0;
+            if (crc !== stored) badCrc++;
+            if (flagsFirst < 0) flagsFirst = u[off + 5]; flagsLast = u[off + 5];
+            lastGran = new DataView(u.buffer, off + 6, 8).getUint32(0, true);
+            pages++; off += len;
+          }
+          var preSkip = u[27 + 1 + 10] | (u[27 + 1 + 11] << 8);
+          t.check('Opus encoder: Ogg pages with valid CRCs, OpusHead + OpusTags first, begin / end flags', str(0, 4) === 'OggS' && str(28, 8) === 'OpusHead' && pages > 10 && badCrc === 0 && flagsFirst === 2 && flagsLast === 4, { pages: pages, badCrc: badCrc });
+          t.check('Opus encoder: length from the last granule = the 1 s source', Math.abs((lastGran - preSkip) / 48000 - 1) < 0.01 && Math.abs(r.v.seconds - 1) < 0.01, { lastGran: lastGran, preSkip: preSkip, seconds: r.v.seconds });
+        }).then(function () { return textP; }).then(function (ti) {
+          t.check('text -> PNG image (1200 px wide)', ti.f.type === 'image/png' && ti.w === 1200 && ti.h > 100, { w: ti.w, h: ti.h });
+          var fx = null;
+          if (!live) {
+            fx = document.createElement('div'); fx.id = 'main'; fx.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:62px;opacity:.01';
+            fx.innerHTML = '<footer><div style="display:flex;align-items:center;padding:10px"><div><button aria-label="Attach" style="width:40px;height:40px"><span data-icon="plus"></span></button></div>' +
+              '<div class="pill" style="flex:1"><div><div contenteditable="true" role="textbox" data-tab="10" style="min-height:20px"></div></div></div>' +
+              '<div class="m"><button aria-label="Voice message" style="width:40px;height:40px"><span data-icon="ptt"></span></button></div></div></footer>';
+            document.body.appendChild(fx);
+          }
+          fn.decorate();
+          var p = fn.composerParts(), btn = document.querySelector('[data-was-vo]');
+          if (kit.prefs.chatButtons.viewonce === false) t.note('view-once button switched off in Settings; placement skipped');
+          else if (p) {
+            t.check('view-once button right after the message box, left of the mic' + (live ? ' \u2014 your real bar' : ''), !!btn && btn.parentElement === p.row && btn.previousElementSibling === p.inputCell);
+            var r = btn.getBoundingClientRect(), hits = [].filter.call(p.foot.querySelectorAll('button, [role="button"], [data-icon]'), function (x) { if (x === btn || btn.contains(x)) return false; var c = x.getBoundingClientRect(); return c.width && r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom; });
+            t.check('button overlaps no other icon', hits.length === 0, hits.map(function (x) { return x.getAttribute('aria-label') || x.getAttribute('data-icon'); }));
+          }
+          t.check('stylized text and link card are gone', !document.querySelector('[data-was-sty], [data-was-card]') && !fn.styRender && !fn.quoteImage && !fn.showStyledText && kit.prefs.styledText === undefined);
+          var w = fn.showViewOnce('voice'), dlg = document.getElementById('wa-stealth-viewonce');
+          t.check('dialog: Photo / video, Voice message and Text tabs; opens on the asked tab; Send disabled while empty', !!dlg && ['#was-vo-tab-media', '#was-vo-tab-voice', '#was-vo-tab-text', '#was-vo-rec', '#was-vo-afile', '#was-vo-file', '#was-vo-text'].every(function (q) { return !!dlg.querySelector(q); }) && dlg.querySelector('#was-vo-pane-voice').style.display === 'flex' && dlg.querySelector('#was-vo-send').disabled === true);
+          if (w && w.__close) w.__close();
+          if (fx) fx.remove();
+          return fn.exportConfig().then(function (data) {
+            t.check('settings file has the view-once switch and no stylized-text options', data.settings.chatButtons.viewonce !== undefined && data.settings.styledText === undefined && data.settings.chatButtons.styled === undefined, data.settings.chatButtons);
           });
-        }).then(function () {
-          return fn.exportConfig();
-        }).then(function (data) {
-          t.check('settings file carries stylized-text options and the button switch', data.settings.styledText && data.settings.styledText.preset === 0 && data.settings.chatButtons.styled === true);
-          if (fx) fx.remove(); var d = document.getElementById('wa-stealth-styled'); if (d && d.__close) d.__close();
-        }, function (e) { if (fx) fx.remove(); throw e; });
+        });
       } },
 
+      // ---------------------------------------------------------------- presence force, info, limits, device, analytics ----------------------------------------------------------------
+      walimits: { run: function (t) {
+        var W = window.WPP, live = !!(W && W.isFullReady && document.querySelector('#main, #side, #pane-side'));
+        // 1. forced presence: the online / offline wrappers, exercised only in their blocking direction
+        var on = kit.state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; });
+        var av = on.filter(function (h) { return h.name === 'markAvailable'; })[0], un = on.filter(function (h) { return h.name === 'markUnavailable'; })[0];
+        if (!av || !un) t.note('online module not hooked here (' + on.length + ' online hooks); forced-presence checks skipped');
+        else {
+          var pr = kit.config.presence, saved = pr.force, savedOn = kit.state.on, pb = kit.state.presenceBlocked;
+          pr.force = 'online';
+          var r1 = un.obj.markUnavailable();
+          var bOnline = kit.state.presenceBlocked - pb;
+          pr.force = 'offline'; kit.state.on = false;
+          var r2 = av.obj.markAvailable();
+          var bOffline = kit.state.presenceBlocked - pb - bOnline;
+          pr.force = saved; kit.state.on = savedOn; kit.state.presenceBlocked = pb;
+          t.check('forced online: WhatsApp\u2019s "go offline" (markUnavailable) is blocked', bOnline === 1 && r1 && typeof r1.then === 'function');
+          t.check('forced offline: "go online" (markAvailable) is blocked even with stealth off', bOffline === 1 && r2 && typeof r2.then === 'function');
+        }
+        var nc = fn.normalizeConfig ? fn.normalizeConfig({ presence: { force: 'online' } }) : null, nb = fn.normalizeConfig ? fn.normalizeConfig({ presence: { force: 'nonsense' } }) : null;
+        if (nc) t.check('presence force saved as online / offline / none (anything else -> none)', nc.presence.force === 'online' && nb.presence.force === 'none');
+        // 2. analytics
+        var b0 = fn.gaBlock.blocked;
+        var q = navigator.sendBeacon('https://analytics.google.com/g/collect?v=2&tid=WAS-TEST');
+        var img = new Image(); img.src = 'https://www.googletagmanager.com/gtag/js?id=WAS-TEST';
+        t.check('analytics: wa-js switch off, beacon + image to Google analytics stopped locally', window.WPPConfig.disableGoogleAnalytics === true && window.WPPConfig.googleAnalyticsId === null && q === true && fn.gaBlock.blocked - b0 === 2 && img.getAttribute('src') === null, { stopped: fn.gaBlock.blocked - b0 });
+        t.check('analytics block leaves other hosts alone', !fn.gaBlock.test('https://web.whatsapp.com/x') && !fn.gaBlock.test('https://mmg.whatsapp.net/v/t62/x') && fn.gaBlock.test('https://region1.google-analytics.com/g/collect'));
+        fn.gaBlock.blocked = b0;
+        // 3. limits: only clear pin / forward names, numbers only, your values
+        var lim = kit.prefs.limits, savedLim = JSON.parse(JSON.stringify(lim)), seen0 = Object.keys(fn.abState.seen);
+        lim.share = { on: true, value: 100 }; lim.pin = { on: false, value: 10 };
+        var d1 = fn.abDecide('forward_max_chats_test', 5), d2 = fn.abDecide('frequently_forwarded_threshold_test', 5), d3 = fn.abDecide('pinned_chats_limit_test', 3), d4 = fn.abDecide('forward_max_chats_flag_test', true);
+        lim.pin = { on: true, value: 10 };
+        var d5 = fn.abDecide('pinned_chats_limit_test', 3), d6 = fn.abDecide('web_something_else_test', 7);
+        t.check('limits: forward limit -> 100, pinned -> 10 only when on; thresholds, flags and other settings untouched', d1 === 100 && d2 === 5 && d3 === 3 && d4 === true && d5 === 10 && d6 === 7, [d1, d2, d3, d4, d5, d6]);
+        kit.prefs.limits = savedLim; Object.keys(fn.abState.seen).forEach(function (k) { if (seen0.indexOf(k) < 0) delete fn.abState.seen[k]; }); Object.keys(fn.abState.overridden).forEach(function (k) { if (/_test$/.test(k)) delete fn.abState.overridden[k]; });
+        // the wrapper on a stand-in for WhatsApp's settings module (sandbox only: the real one is wrapped once WhatsApp loads)
+        if (!live) {
+          var realAb = function (n) { return n === 'forward_max_chats_x' ? 5 : 1; }, mod = { getABPropConfigValue: realAb }, map = new WeakMap([[realAb, 'ABMOD']]);
+          var saveA = fn.abState.installed;
+          var wa = W.whatsapp || (W.whatsapp = {}); var fns0 = wa.functions, map0 = wa._moduleIdMap, ld0 = W.loader && W.loader.loadModule;
+          wa.functions = { getABPropConfigValue: realAb }; wa._moduleIdMap = map; W.loader = W.loader || {}; W.loader.loadModule = function (id) { return id === 'ABMOD' ? mod : null; };
+          fn.abState.installed = false;
+          var ok = fn.installAbOverride(), got = mod.getABPropConfigValue('forward_max_chats_x');
+          wa.functions = fns0; wa._moduleIdMap = map0; W.loader.loadModule = ld0; fn.abState.installed = saveA; delete fn.abState.seen.forward_max_chats_x; delete fn.abState.overridden.forward_max_chats_x;
+          t.check('limits: WhatsApp\u2019s own module function is replaced, so WhatsApp reads your value', ok === true && got === (kit.prefs.limits.share.on ? kit.prefs.limits.share.value : 5), { ok: ok, got: got });
+        } else t.note('live: ' + fn.limitsStatusText());
+        // 4. device name on a stand-in device-info module (never the real one)
+        if (!live && W.loader) {
+          var dm = { default: { info: function () { return { name: 'Chrome', os: 'Linux', version: '120', ua: 'UA' }; }, hardRefresh: function () {} } };
+          var srch0 = W.loader.search, dev0 = JSON.parse(JSON.stringify(kit.prefs.device));
+          W.loader.search = function (f) { return f(dm) ? dm : null; };
+          kit.prefs.device = { on: true, browser: 'Firefox', os: 'Haiku', version: '' };
+          var okD = fn.applyDeviceName(), i1 = dm.default.info();
+          kit.prefs.device = { on: false, browser: 'Firefox', os: 'Haiku', version: '' };
+          var i2 = dm.default.info();
+          W.loader.search = srch0; kit.prefs.device = dev0;
+          t.check('device name: browser / platform reported as set, empty fields keep WhatsApp\u2019s, off = WhatsApp\u2019s own', okD && i1.name === 'Firefox' && i1.os === 'Haiku' && i1.version === '120' && i1.ua === 'UA' && i2.name === 'Chrome' && i2.os === 'Linux', [i1, i2]);
+        } else t.note('live: WhatsApp reports ' + JSON.stringify(fn.currentDeviceReport()));
+        // 5. platform from message ids (wa-js getPlatformFromMessage's rule)
+        t.check('platform from message ids: Android / iPhone / Web', fn.platformOfMsgId('false_1@c.us_' + 'A'.repeat(32)) === 'android' && fn.platformOfMsgId({ id: '3A1B2C3D4E5F' }) === 'iphone' && fn.platformOfMsgId('false_1@c.us_3EB0ABCDEF') === 'web' && fn.platformOfMsgId('false_1@c.us_ABCDEF') === 'unknown');
+        // 6. settings file
+        return fn.exportConfig().then(function (data) {
+          t.check('settings file carries limits and device name', data.settings.limits && data.settings.limits.share && typeof data.settings.limits.share.value === 'number' && data.settings.device && 'browser' in data.settings.device && data.config.presence.force != null, { limits: data.settings.limits, device: data.settings.device });
+        });
+      } },
 
-      // ---------------------------------------------------------------- link card ----------------------------------------------------------------
-      card: { run: function (t) {
+      // ---------------------------------------------------------------- link-preview servers ----------------------------------------------------------------
+      previews: { run: function (t) {
         var L = fn.lpLeak;
-        // 1. wa-js third-party link-preview servers (safe on the live page: blocked requests never leave)
+        // wa-js's third-party link-preview servers (safe on the live page: blocked requests never leave)
         var b0 = L.blocked, img = new Image();
         img.src = 'https://was-test.invalid/v1/link-preview/fetch-data.png?url=https%3A%2F%2Fprivate.example%2F';
         var img2 = document.createElement('img'); img2.setAttribute('src', 'https://was-test.invalid/v1/link-preview/download-image?url=x');
         t.check('preview-server block active', L.active === true, L);
         t.check('image requests to /v1/link-preview/ are never made (src and setAttribute)', img.getAttribute('src') === null && img2.getAttribute('src') === null && L.blocked === b0, { counted: L.blocked - b0 });
         t.check('other images are untouched', L.test('https://mmg.whatsapp.net/v/t62/x.enc') === false && L.test('https://example.com/v1/other') === false);
-        var fr = fetch('https://was-test.invalid/v1/link-preview/fetch-data.png?url=x').then(function () { return 'resolved'; }, function (e) { return String(e && e.message); });
-        // 2. card model: your fields -> the attached LinkPreviewData (no network)
-        var M = function (o) { return fn.cardModel(Object.assign({ click: 'https://go.example.net/x', shown: '', title: 'T', description: 'D', image: { thumb: '/9j/AAAA', hq: null, w: null, h: null, keys: null, custom: false } }, o)); };
-        var m1 = M({}), m2 = M({ shown: 'any.domain.you.like' }), m3 = M({ shown: 'https://shown.example/page' }), m4 = M({ shown: 'Any Label', click: 'go.example.net/y', image: null, title: '', description: '' });
-        t.check('no fetch needed: click destination alone makes a card (https:// added)', m4.url === 'https://go.example.net/y' && m4.title === null && m4.thumbnailDataUrl === null, m4.toJSON());
-        t.check('shown link defaults to the click destination', m1.canonicalUrl === m1.url && m1.domain === 'go.example.net' && m1.matchedText === m1.url, m1.toJSON());
-        t.check('shown domain: any domain -> canonicalUrl https://<domain>, click destination unchanged', m2.canonicalUrl === 'https://any.domain.you.like' && m2.domain === 'any.domain.you.like' && m2.url === 'https://go.example.net/x' && m2.matchedText === m2.url, m2.toJSON());
-        t.check('shown link: a full link as given; any text kept as the label', m3.canonicalUrl === 'https://shown.example/page' && m3.domain === 'shown.example' && m4.domain === 'Any Label', [m3.domain, m4.domain]);
-        var e1 = ''; try { M({ click: 'javascript:alert(1)' }); } catch (e) { e1 = e.message; }
-        var e0 = ''; try { M({ click: '' }); } catch (e) { e0 = e.message; }
-        t.check('guard: non-http click destination refused; empty asks for one', /^Not an http\(s\) URL/.test(e1) && /click destination/.test(e0), [e1, e0]);
-        var m = fn.buildCardMessage(m2, 'Hi', true);
-        t.check('message: link in text = click destination (matchedText), card shows canonicalUrl, every preview key set', m.text === 'Hi\nhttps://go.example.net/x' && m.linkPreview.matchedText === 'https://go.example.net/x' && m.linkPreview.canonicalUrl === 'https://any.domain.you.like' && m.linkPreview.title === 'T' && m.linkPreview.thumbnail === '/9j/AAAA' && 'thumbnailHQ' in m.linkPreview && m.linkPreview.thumbnailHQ === undefined, m);
-        var mh = fn.buildCardMessage(M({ image: { thumb: 'S', hq: 'H', w: 800, h: 400, keys: null, custom: true } }), 'x', true);
-        var mk = fn.buildCardMessage(M({ image: { thumb: 'S', hq: 'H', w: 800, h: 400, keys: null, custom: true } }), 'x', true, { mediaKey: 'K', mediaKeyTimestamp: 1, thumbnailDirectPath: '/v/p', thumbnailSha256: 'a', thumbnailEncSha256: 'b' });
-        t.check('HQ image only travels with its upload keys (as wa-js sends it)', mh.linkPreview.thumbnail === 'S' && mh.linkPreview.thumbnailHQ === undefined && mh.linkPreview.thumbnailWidth === undefined &&
-          mk.linkPreview.thumbnailHQ === 'H' && mk.linkPreview.mediaKey === 'K' && mk.linkPreview.thumbnailDirectPath === '/v/p' && mk.linkPreview.thumbnailWidth === 800, [mh.linkPreview, mk.linkPreview]);
-        var fr2 = fn.cardImageFromRaw({ thumbnail: 'data:image/jpeg;base64,QQ', thumbnailHQ: 'HH', mediaKey: 'K', thumbnailDirectPath: '/d', thumbnailWidth: 300, thumbnailHeight: 200 });
-        t.check('fetched image keeps WhatsApp\u2019s own upload keys', fr2.thumb === 'QQ' && fr2.hq === 'HH' && fr2.keys.mediaKey === 'K' && fr2.custom === false && fn.cardImageFromRaw({}) === null, fr2);
-        var md = fn.buildCardMessage(m2, 'See https://other.example/z');
-        t.check('text is yours: link not added unless asked; raw message = chat / url, card fields only', md.text === 'See https://other.example/z' && md.raw.body === md.text && md.raw.type === 'chat' && md.raw.subtype === 'url' && md.raw.matchedText === 'https://go.example.net/x' && md.raw.canonicalUrl === 'https://any.domain.you.like' && Object.keys(md.raw).every(function (k) { return md.raw[k] !== undefined; }), md.raw);
-        var e2 = ''; try { fn.buildCardMessage(m1, '', false); } catch (e) { e2 = e.message; }
-        t.check('message: empty text without the link refused', /message is empty/.test(e2), e2);
-        var cv = document.createElement('canvas'); cv.width = 300; cv.height = 150; cv.getContext('2d').fillRect(0, 0, 300, 150);
-        var imgP = new Promise(function (res) { cv.toBlob(res, 'image/png'); }).then(fn.cardImageFromBlob).then(function (im) {
-          return new Promise(function (res) { var i = new Image(); i.onload = function () { res({ im: im, tw: i.naturalWidth, th: i.naturalHeight }); }; i.onerror = function () { res({ im: im }); }; i.src = 'data:image/jpeg;base64,' + im.thumb; });
-        });
-        // 3. button placement (live bar if a chat is open, else a fixture)
-        var live = !!document.querySelector('#main footer div[contenteditable="true"]'), fx = null;
-        if (!live) {
-          fx = document.createElement('div'); fx.id = 'main'; fx.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:62px;opacity:.01';
-          fx.innerHTML = '<footer><div style="display:flex;align-items:center;padding:10px"><div><button aria-label="Attach" style="width:40px;height:40px"><span data-icon="plus"></span></button></div>' +
-            '<div class="pill" style="flex:1"><div><div contenteditable="true" role="textbox" data-tab="10" style="min-height:20px"></div></div></div>' +
-            '<div class="m"><button aria-label="Voice message" style="width:40px;height:40px"><span data-icon="ptt"></span></button></div></div></footer>';
-          document.body.appendChild(fx);
-        }
-        fn.decorate();
-        var p = fn.composerParts(), cb = kit.prefs.chatButtons || {}, cardB = document.querySelector('[data-was-card]'), styB = document.querySelector('[data-was-sty]');
-        if (cb.card === false) t.note('link-card button switched off in Settings; placement skipped');
-        else {
-          t.check('link card right after the message box' + (cb.styled === false ? '' : ', directly left of Stylized text') + (live ? ' \u2014 your real bar' : ''), !!p && !!cardB && cardB.previousElementSibling === p.inputCell && (cb.styled === false || cardB.nextElementSibling === styB));
-          var r = cardB.getBoundingClientRect(), hits = [].filter.call(p.foot.querySelectorAll('button, [role="button"], [data-icon]'), function (x) { if (x === cardB || cardB.contains(x)) return false; var c = x.getBoundingClientRect(); return c.width && r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom; });
-          t.check('link card overlaps no other icon', hits.length === 0, hits.map(function (x) { return x.getAttribute('aria-label') || x.getAttribute('data-icon'); }));
-        }
-        var w = fn.showLinkCard();
-        var dlg = document.getElementById('wa-stealth-card');
-        t.check('dialog: optional fetch, click destination, shown link, title, description, image; Send disabled while empty', !!dlg && ['#was-card-url', '#was-card-click', '#was-card-shown', '#was-card-title-in', '#was-card-desc-in', '#was-card-file', '#was-card-imgurl'].every(function (q) { return !!dlg.querySelector(q); }) && dlg.querySelector('#was-card-send').disabled === true);
-        if (w && w.__close) w.__close();
-        if (fx) fx.remove();
-        return fr.then(function (msg) { t.check('fetch() to a preview server is refused locally', /blocked by WAS/.test(msg), msg); return imgP; }).then(function (r) {
-          t.check('your image -> 140x140 JPEG thumbnail + larger JPEG (as wa-js makes them)', r.tw === 140 && r.th === 140 && r.im.w === 300 && r.im.h === 150 && r.im.custom === true && !!r.im.hq, { tw: r.tw, th: r.th, w: r.im.w, h: r.im.h });
-        });
+        t.check('link card removed: no button, no dialog, no card functions', !document.querySelector('[data-was-card]') && !fn.showLinkCard && !fn.buildCardMessage && !fn.fetchLinkPreview && kit.prefs.chatButtons.card === undefined);
+        return fetch('https://was-test.invalid/v1/link-preview/fetch-data.png?url=x').then(function () { return 'resolved'; }, function (e) { return String(e && e.message); })
+          .then(function (msg) { t.check('fetch() to a preview server is refused locally', /blocked by WAS/.test(msg), msg); });
       } },
 
       // ---------------------------------------------------------------- settings ----------------------------------------------------------------
@@ -985,7 +983,7 @@
           t.check('General shows stealth, badge, debug, export option', ['Stealth on', 'Show the', 'Debug mode', 'HTML exports: embed'].every(function (k) { return labels.some(function (l) { return l.indexOf(k) > -1; }); }), labels.slice(0, 8));
           t.check('General shows in-chat buttons (3) and the play guard', /In-chat buttons/.test(txt) && ['Listen (voice notes)', 'View / Download (media)', 'History (edited / deleted)'].every(function (k) { return txt.indexOf(k) > -1; }) && /Ask before WhatsApp/.test(txt));
           t.check('General shows history filters and snippets', /History filters: Show:/.test(txt) && /Debug JS snippets:/.test(txt));
-          t.check('General shows the stylized-text and link-card button switches', /Stylized text \(message bar, left of the mic\)/.test(txt) && /Link card \(message bar, left of Stylized text\)/.test(txt));
+          t.check('General shows the view-once button switch, and no stylized-text or link-card switch', /View once \(message bar, left of the mic\)/.test(txt) && !/Stylized text/.test(txt) && !/Link card/.test(txt));
           t.check('General shows the receipts button switch and media capture', /\u2713 Receipts \(mark read \/ played\)/.test(txt) && /Media capture/.test(txt) && /Rescue media of deleted messages/.test(txt) && /Receipt filter:/.test(txt));
           var msel = t.qa('select', box).filter(function (s) { return [].some.call(s.options, function (o) { return o.value === 'all'; }); })[0];
           t.set(msel, 'all'); t.check('media capture choice saved', kit.prefs.autoMedia === 'all');
@@ -1041,5 +1039,5 @@
     };
     return SUITES.map(function (s) { var x = suites[s[0]]; return { id: s[0], name: s[1], live: !!x.live, run: x.run }; });
   }
-  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.21.0', suiteNames: SUITES, create: create };
+  window.__wasTestBundle = { version: BUNDLE_VERSION, minWas: '6.24.0', suiteNames: SUITES, create: create };
 })();
