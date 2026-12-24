@@ -2,7 +2,7 @@
 // @name         WAS - WhatsApp Stealth
 // @namespace    https://github.com/kaerez/unshort/wa-stealth.user.js
 // @supportURL   https://github.com/kaerez/unshort/wa-stealth.user.js
-// @version      6.21.1
+// @version      6.24.0
 // @updateURL    https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaerez/unshort/main/wa-stealth.user.js
 // @description  WAS - WhatsApp Stealth
@@ -84,7 +84,7 @@
 
 (function () {
   'use strict';
-  var VERSION = '6.21.1';
+  var VERSION = '6.24.0';
   // ---------- Single instance + loader protection ----------
   // Two installs of this script (e.g. one from the GitHub URL and one pasted by hand) also load wa-js twice. wa-js traps
   // window.__d / window.require with an accessor seeded from descriptor.value; a second wa-js that loads after WhatsApp
@@ -146,6 +146,52 @@
       lpLeak.active = true;
     } catch (e) { lpLeak.error = String(e && e.message || e); }
   })();
+  // wa-js 4.8.x ships Google Analytics (its own id G-MTQ4KY110F, on by default): page views, login / logout and errors
+  // go to analytics.google.com via navigator.sendBeacon, with the page address, screen size, language and a stored
+  // client id. Its login / logout handlers are registered when wa-js loads, before this script runs, so the config
+  // switch alone cannot stop them: WAS sets disableGoogleAnalytics AND blocks every request to Google's analytics hosts.
+  var gaBlock = { blocked: 0, hosts: {}, active: false, configSet: false };
+  (function blockAnalytics() {
+    var RE = /^https?:\/\/([a-z0-9-]+\.)*(google-analytics\.com|analytics\.google\.com|googletagmanager\.com|doubleclick\.net)(:\d+)?\//i;
+    function hit(u) {
+      try {
+        u = String(u && u.url || u || ''); if (!RE.test(u)) return false;
+        var h = u.split('/')[2] || '?';
+        gaBlock.blocked++; gaBlock.hosts[h] = (gaBlock.hosts[h] || 0) + 1;
+        if (gaBlock.blocked <= 3) try { console.warn('[wa-stealth] blocked analytics request to ' + h); } catch (e) {}
+        return true;
+      } catch (e) { return false; }
+    }
+    gaBlock.test = function (u) { return RE.test(String(u || '')); };
+    try {
+      var cf = window.WPPConfig;
+      if (cf && typeof cf === 'object') { cf.disableGoogleAnalytics = true; cf.googleAnalyticsId = null; }
+      else window.WPPConfig = { disableGoogleAnalytics: true, googleAnalyticsId: null, linkPreviewApiServers: [] };
+      gaBlock.configSet = true;
+    } catch (e) {}
+    try {
+      var nav = window.navigator, sb = nav && nav.sendBeacon;
+      if (typeof sb === 'function') {
+        var beacon = function (u) { if (hit(u)) return true; return sb.apply(nav, arguments); }; // "queued": nothing is sent
+        beacon.__waStealth = true;
+        try { nav.sendBeacon = beacon; } catch (e) {}
+        if (nav.sendBeacon !== beacon) try { Object.defineProperty(nav, 'sendBeacon', { value: beacon, configurable: true, writable: true }); } catch (e) {}
+      }
+      var of = window.fetch;
+      if (typeof of === 'function') window.fetch = function (input) { if (hit(input)) return Promise.reject(new TypeError('blocked by WAS: analytics')); return of.apply(this, arguments); };
+      var xo = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (m, u) { if (hit(u)) throw new TypeError('blocked by WAS: analytics'); return xo.apply(this, arguments); };
+      var d = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      if (d && d.set) {
+        var setSrc = function (v) { if (hit(v)) { var img = this; setTimeout(function () { try { img.dispatchEvent(new Event('error')); } catch (e) {} }, 0); return; } return d.set.call(this, v); };
+        setSrc.__waStealth = true;
+        Object.defineProperty(HTMLImageElement.prototype, 'src', { configurable: true, enumerable: d.enumerable, get: d.get, set: setSrc });
+      }
+      var sa = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (n, v) { if ((this instanceof HTMLImageElement || this instanceof HTMLScriptElement) && String(n).toLowerCase() === 'src' && hit(v)) return; return sa.apply(this, arguments); };
+      gaBlock.active = nav.sendBeacon === beacon || typeof sb !== 'function';
+    } catch (e) { gaBlock.error = String(e && e.message || e); }
+  })();
   (function protectLoader() {
     function toData(key, v) { try { Object.defineProperty(window, key, { value: v, writable: true, configurable: true, enumerable: true }); instance.loader[key] = 'data'; return true; } catch (e) { return false; } }
     function guard(key) {
@@ -178,7 +224,7 @@
   })();
   var MEDIA_TYPES = ['image', 'video', 'audio', 'ptt', 'ptv', 'document', 'sticker', 'gif'];
   var state = { on: true, hooks: [], hookRefs: [], blocked: 0, presenceBlocked: 0, testing: false, wppReady: false, badge: true, debug: false, theme: 'light', waMarkers: {}, counts: { new: 0, edit: 0, revoke: 0 }, stanzaSend: null, pendingRead: null, playedMod: null, lru: null, blobCache: null };
-  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, #wa-stealth-menu, #wa-stealth-selbar, #wa-stealth-styled, [data-was-bar], [data-was-sty], #wa-stealth-card, [data-was-card], [data-was-hdr], [data-was-stdl], [data-was-strules]';
+  var OUR_SEL = '#wa-stealth-panel, #wa-stealth-badge, #wa-stealth-confirm, #wa-stealth-viewer, #wa-stealth-player, #wa-stealth-debug, #wa-stealth-pick-hl, #wa-stealth-toast, #wa-stealth-status, #wa-stealth-settings, #wa-stealth-chatovr, #wa-stealth-kindovr, #wa-stealth-msg, #wa-stealth-menu, #wa-stealth-selbar, #wa-stealth-viewonce, #wa-stealth-info, [data-was-bar], [data-was-vo], [data-was-hdr], [data-was-stdl], [data-was-strules]';
   function noop() {}
   function nowISO() { return new Date().toISOString(); }
   function fmt(ts) { var d = new Date(ts); return isNaN(d) ? String(ts) : d.toLocaleString('en-GB', { hour12: false }); }
@@ -412,7 +458,8 @@
       kinds: kinds,
       overrides: overrides,
       // Presence: never announce "online" from Web (ghost) and hide typing / recording. Defaults on; both follow the stealth switch.
-      presence: { ghost: pr.ghost !== false, hideTyping: pr.hideTyping !== false }
+      // force: 'online' / 'offline' pins your presence whatever WhatsApp Web does (and whether stealth is on or off).
+      presence: { ghost: pr.ghost !== false, hideTyping: pr.hideTyping !== false, force: pr.force === 'online' || pr.force === 'offline' ? pr.force : 'none' }
     };
   }
   var config = normalizeConfig(null); // defaults until the stored config loads (capture everything)
@@ -830,7 +877,12 @@
       fns: ['markPlayed'], tap: function (m) { state.playedMod = m; } },
     // WhatsApp's Stream model announces "online" (markAvailable). Same condition wa-js uses (module exporting Stream).
     { id: 'online', presence: true, test: function (m) { return !!m.Stream && isFn(m.Stream, 'markAvailable') && isFn(m.Stream, 'markUnavailable'); },
-      obj: function (m) { return m.Stream; }, fns: ['markAvailable'], gate: presenceGate('ghost') },
+      obj: function (m) { return m.Stream; }, fns: ['markAvailable', 'markUnavailable'],
+      gateFor: function (n) {
+        return n === 'markAvailable'
+          ? function () { var p = config.presence || {}; return p.force === 'offline' || (p.force !== 'online' && state.on && !!p.ghost); }
+          : function () { return (config.presence || {}).force === 'online'; }; // markUnavailable: blocked only while forced online
+      } },
     // ChatPresence: "typing..." and "recording audio..." indicators (wa-js finds it by markComposing).
     { id: 'typing', presence: true, test: function (m) { return isFn(m, 'markComposing') && isFn(m, 'markRecording') && isFn(m, 'markPaused'); },
       fns: ['markComposing', 'markRecording'], gate: presenceGate('hideTyping') },
@@ -861,7 +913,7 @@
         if (!t.test(m)) return;
         state.waMarkers[t.id]++;
         var obj = t.obj ? t.obj(m) : m;
-        (t.fns || []).forEach(function (n) { hookFn(obj, n, (t.presence ? 'PRES.' : 'WA.') + t.id, t.gate); });
+        (t.fns || []).forEach(function (n) { hookFn(obj, n, (t.presence ? 'PRES.' : 'WA.') + t.id, t.gateFor ? t.gateFor(n) : t.gate); });
         if (t.tap) { try { t.tap(m); } catch (e) { logE('module tap failed', t.id, e); } }
       });
     });
@@ -877,9 +929,20 @@
   function waHookCount() { return state.hooks.filter(function (h) { return h.indexOf('WA.') === 0; }).length; }
   function presHookCount() { return state.hooks.filter(function (h) { return h.indexOf('PRES.') === 0; }).length; }
   // When ghost is active, drop any "online" state WhatsApp Web already announced (markUnavailable itself is never blocked).
+  var presenceTimer = null;
   function applyPresence() {
-    if (!(state.on && config.presence && config.presence.ghost)) return;
-    try { var ref = state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; })[0]; if (ref && typeof ref.obj.markUnavailable === 'function') ref.obj.markUnavailable(); } catch (e) { logW('markUnavailable failed', e); }
+    var p = config.presence || {}, ref = state.hookRefs.filter(function (h) { return h.path === 'PRES.online'; })[0], S = ref && ref.obj;
+    clearInterval(presenceTimer); presenceTimer = null;
+    if (p.force === 'online' || p.force === 'offline') {
+      // Re-assert every 30 s: WhatsApp resets its own state after reconnects; the hooks keep the other direction blocked.
+      var want = p.force === 'online', push = function () {
+        try { if (S && (S.available !== want || !presenceTimer)) { if (want) S.markAvailable(); else S.markUnavailable(); } } catch (e) { logW('forced presence failed', e); }
+      };
+      push(); presenceTimer = setInterval(push, 30000);
+      return;
+    }
+    if (!(state.on && p.ghost)) return;
+    try { if (S && typeof S.markUnavailable === 'function') S.markUnavailable(); } catch (e) { logW('markUnavailable failed', e); }
   }
   function hookFn(obj, name, path, gate) {
     try {
@@ -921,6 +984,7 @@
     bindEvents();
     var full = !!(window.WPP.isFullReady || window.WPP.isReady);
     if (full) state.wppReady = true;
+    if (full) { if (!abState.installed) installAbOverride(); if (!deviceState.applied) applyDeviceName(); }
     HOOK_NAMES.forEach(function (n) { hookFn(window.WPP.chat, n, 'WPP.chat'); });
     // WPP.whatsapp (including .functions) is deliberately NOT touched: every key is a wa-js lazy getter that runs a full
     // module search when read and logs "Module X was not found" when this WhatsApp build lacks it. wa-js reads the
@@ -2847,7 +2911,8 @@
       '<div style="color:#8696a0;margin:6px 0">Viewing or downloading here sends no "viewed"/"seen" receipt.</div>' +
       '<div style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap"><input id="was-dp-jid" placeholder="Number or name@lid \u2192 profile photo" style="padding:4px 6px;border-radius:6px;border:1px solid #3b4a54;background:#0b141a;color:#e9edef;flex:1;min-width:160px">' +
       '<button id="was-dp-view" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#128c4a;color:#fff;cursor:pointer">View photo</button>' +
-      '<button id="was-dp-dl" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Download</button></div>' +
+      '<button id="was-dp-dl" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Download</button>' +
+      '<button id="was-dp-info" title="Contact info: names, ids, platform, about, business, groups in common (empty box: the open chat)" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">Info</button></div>' +
       '<div style="border-top:1px solid #2a3942;margin:6px 0;padding-top:6px;display:flex;gap:8px;align-items:center"><b>Statuses</b> <span id="was-st-sub" style="color:#8696a0;flex:1"></span>' +
         '<button id="was-st-rules" title="Capture / ignore rules for every status" style="font:11px system-ui;padding:3px 8px;border-radius:6px;border:0;background:#2a3942;color:#e9edef;cursor:pointer">\u2699 Rules for all statuses</button></div>' +
       '<div id="was-st-kind" style="color:#8696a0;margin:0 0 4px"></div>' +
@@ -2857,6 +2922,7 @@
     var jin = box.querySelector('#was-dp-jid');
     box.querySelector('#was-dp-view').onclick = function () { var j = normJid(jin.value); if (j) viewProfilePic(j); };
     box.querySelector('#was-dp-dl').onclick = function () { var j = normJid(jin.value); if (j) downloadProfilePic(j); };
+    box.querySelector('#was-dp-info').onclick = function () { showContactInfo(jin.value); };
     jin.addEventListener('keydown', function (e) { if (e.key === 'Enter') { var j = normJid(jin.value); if (j) viewProfilePic(j); } });
     box.querySelector('#was-st-rules').onclick = function () { showKindOverride('status'); };
     renderStatusList(box);
@@ -2906,21 +2972,30 @@
   var CONFIG_FORMAT = 3; // 1 = pre-6.9 (status/channel as capture categories, separate ignore list); 2 = rules only; 3 = rules + every other setting
   // Preferences (settings key 'prefs'): switches and tunables that are not capture rules.
   var PREF_LIMITS = { logMax: [50, 5000, 400], sweepMinutes: [0, 1440, 60], rescanMax: [0, 50, 10], autorunDelaySec: [0, 600, 30] };
-  var CHAT_BUTTONS = ['listen', 'media', 'history', 'receipts', 'styled', 'card'];
+  var CHAT_BUTTONS = ['listen', 'media', 'history', 'receipts', 'viewonce'];
   var AUTO_MEDIA = ['wa', 'all', 'off'];
-  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true, styled: true, card: true }, styledText: { preset: 1, opts: {}, heading: '' }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
+  function defaultPrefs() { return { exportEmbed: true, stealthOn: true, badge: true, guardNativePlay: true, chatButtons: { listen: true, media: true, history: true, receipts: true, viewonce: true }, limits: { pin: { on: false, value: 10 }, share: { on: true, value: 100 } }, device: { on: false, browser: '', os: '', version: '' }, autoMedia: 'wa', rescueDeleted: true, logMax: 400, sweepMinutes: 60, rescanMax: 10, autorunDelaySec: 30 }; }
   function normalizePrefs(v) {
     var p = defaultPrefs(); v = v && typeof v === 'object' ? v : {};
     ['exportEmbed', 'stealthOn', 'badge', 'guardNativePlay', 'rescueDeleted'].forEach(function (k) { if (typeof v[k] === 'boolean') p[k] = v[k]; });
     if (v.chatButtons && typeof v.chatButtons === 'object') CHAT_BUTTONS.forEach(function (k) { if (typeof v.chatButtons[k] === 'boolean') p.chatButtons[k] = v.chatButtons[k]; });
     if (AUTO_MEDIA.indexOf(v.autoMedia) > -1) p.autoMedia = v.autoMedia;
-    p.styledText = normalizeStyled(v.styledText);
+    if (v.limits && typeof v.limits === 'object') ['pin', 'share'].forEach(function (k) {
+      var x = v.limits[k]; if (!x || typeof x !== 'object') return;
+      if (typeof x.on === 'boolean') p.limits[k].on = x.on;
+      var n = Math.round(+x.value); if (x.value != null && x.value !== '' && isFinite(n)) p.limits[k].value = Math.max(1, Math.min(1000, n));
+    });
+    if (v.device && typeof v.device === 'object') {
+      if (typeof v.device.on === 'boolean') p.device.on = v.device.on;
+      ['browser', 'os', 'version'].forEach(function (k) { if (typeof v.device[k] === 'string') p.device[k] = v.device[k].trim().slice(0, 60); });
+    }
     Object.keys(PREF_LIMITS).forEach(function (k) { var L = PREF_LIMITS[k], n = Math.round(+v[k]); if (v[k] != null && v[k] !== '' && isFinite(n)) p[k] = Math.max(L[0], Math.min(L[1], n)); });
     return p;
   }
   var prefs = defaultPrefs();
-  function loadPrefs() { return idb.getSetting('prefs').then(function (r) { prefs = normalizePrefs(r && r.v); return prefs; }); }
-  function savePrefs() { return idb.putSetting('prefs', prefs); }
+  var prefsLoadedOnce = false;
+  function loadPrefs() { return idb.getSetting('prefs').then(function (r) { prefs = normalizePrefs(r && r.v); prefsLoadedOnce = true; try { localStorage.setItem('was.device', JSON.stringify(prefs.device)); } catch (e) {} return prefs; }); }
+  function savePrefs() { try { localStorage.setItem('was.device', JSON.stringify(prefs.device)); } catch (e) {} return idb.putSetting('prefs', prefs); }
   // Runtime effect of the tunables (safe to call any time).
   var sweepTimer = null;
   function applyPrefs() {
@@ -2930,7 +3005,7 @@
     if (prefs.sweepMinutes > 0) sweepTimer = setInterval(function () { if (config) pruneRetention(); }, prefs.sweepMinutes * 60000);
   }
   function setPref(k, v) { var o = {}; o[k] = v; prefs = normalizePrefs(Object.assign({}, prefs, o)); applyPrefs(); if (k === 'chatButtons') scheduleDecorate(); return savePrefs(); }
-  function setStealth(on) { state.on = !!on; prefs.stealthOn = state.on; savePrefs(); if (state.on) applyPresence(); updateBadge(); log(state.on ? 'stealth ON' : 'stealth OFF (saved)'); }
+  function setStealth(on) { state.on = !!on; prefs.stealthOn = state.on; savePrefs(); applyPresence(); updateBadge(); log(state.on ? 'stealth ON' : 'stealth OFF (saved)'); }
   function setBadge(show) { state.badge = !!show; prefs.badge = state.badge; savePrefs(); updateBadge(); if (!state.badge) toast('Badge hidden \u2014 Ctrl+Alt+W brings WAS back'); }
   // Everything that is a setting, besides the rules config. Kept in one place so Settings, export and import agree.
   function collectSettings() {
@@ -2941,7 +3016,7 @@
         exportEmbed: prefs.exportEmbed !== false,
         stealthOn: state.on, badge: state.badge, guardNativePlay: prefs.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons),
         media: { auto: prefs.autoMedia, rescueDeleted: prefs.rescueDeleted },
-        styledText: normalizeStyled(prefs.styledText),
+        limits: JSON.parse(JSON.stringify(prefs.limits)), device: Object.assign({}, prefs.device),
         advanced: { logMax: prefs.logMax, sweepMinutes: prefs.sweepMinutes, rescanMax: prefs.rescanMax, autorunDelaySec: prefs.autorunDelaySec },
         snippets: ((r && r.v) || []).map(function (x) { return { name: x.name, code: x.code, autorun: !!x.autorun, updatedAt: x.updatedAt }; })
       };
@@ -2964,8 +3039,9 @@
     if (typeof st.exportEmbed === 'boolean') prefs.exportEmbed = st.exportEmbed;
     if (typeof st.guardNativePlay === 'boolean' || (st.chatButtons && typeof st.chatButtons === 'object')) { prefs = normalizePrefs(Object.assign({}, prefs, { guardNativePlay: st.guardNativePlay, chatButtons: Object.assign({}, prefs.chatButtons, st.chatButtons || {}) })); scheduleDecorate(); }
     if (st.media && typeof st.media === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { autoMedia: st.media.auto, rescueDeleted: st.media.rescueDeleted }));
-    if (st.styledText && typeof st.styledText === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { styledText: st.styledText }));
     if (st.advanced && typeof st.advanced === 'object') { prefs = normalizePrefs(Object.assign({}, prefs, st.advanced)); applyPrefs(); }
+    if (st.limits && typeof st.limits === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { limits: st.limits }));
+    if (st.device && typeof st.device === 'object') prefs = normalizePrefs(Object.assign({}, prefs, { device: st.device }));
     jobs.push(savePrefs());
     if (typeof st.stealthOn === 'boolean' && st.stealthOn !== state.on) { setStealth(st.stealthOn); out.stealthChanged = st.stealthOn ? 'on' : 'off'; }
     if (typeof st.badge === 'boolean' && st.badge !== state.badge) setBadge(st.badge);
@@ -3014,7 +3090,7 @@
   var lastConfigImport = null;
   function configImportSummary() {
     var r = lastConfigImport || {};
-    return 'Settings imported' + (r.stealthChanged === 'off' ? '. WARNING: the file turned stealth OFF \u2014 receipts will be sent until you turn it back on' : '') + (r.settings ? ' (rules, presence, theme, debug, stealth, badge, in-chat buttons, play guard, advanced, history filters, export option' + (r.snippets ? ', ' + r.snippets + ' snippet' + (r.snippets === 1 ? '' : 's') : '') + ')' : ' (rules only: older file)') +
+    return 'Settings imported' + (r.stealthChanged === 'off' ? '. WARNING: the file turned stealth OFF \u2014 receipts will be sent until you turn it back on' : '') + (r.settings ? ' (rules, presence, theme, debug, stealth, badge, in-chat buttons, WhatsApp limits, linked-device name, play guard, advanced, history filters, export option' + (r.snippets ? ', ' + r.snippets + ' snippet' + (r.snippets === 1 ? '' : 's') : '') + ')' : ' (rules only: older file)') +
       (r.autorunDisabled ? '. ' + r.autorunDisabled + ' snippet' + (r.autorunDisabled === 1 ? ' was' : 's were') + ' set to autorun in the file; autorun is off here until you turn it on in Debug > JS.' : '.');
   }
   // After any rule change: persist, and refresh what depends on it (history list "ignored", retention).
@@ -3178,14 +3254,14 @@
     gs.appendChild(chk('Show the \uD83D\uDE0E badge', state.badge, 'Remembered. Double-clicking the badge also hides it. Ctrl+Alt+W always brings it back and opens WAS.', function (v) { setBadge(v); }));
     var ib = document.createElement('div'); ib.style.cssText = 'margin:6px 0 2px;color:#d1d7db'; ib.textContent = 'In-chat buttons (next to messages, and in the message bar):'; gs.appendChild(ib);
     var ibg = document.createElement('div'); ibg.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;margin:0 0 4px 22px';
-    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)'], ['styled', 'Stylized text (message bar, left of the mic)'], ['card', 'Link card (message bar, left of Stylized text)']].forEach(function (p) {
+    [['listen', 'Listen (voice notes)'], ['media', 'View / Download (media)'], ['history', 'History (edited / deleted)'], ['receipts', '\u2713 Receipts (mark read / played)'], ['viewonce', 'View once (message bar, left of the mic)']].forEach(function (p) {
       var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
       var c = document.createElement('input'); c.type = 'checkbox'; c.checked = prefs.chatButtons[p[0]] !== false;
       c.onchange = function () { var o = Object.assign({}, prefs.chatButtons); o[p[0]] = c.checked; setPref('chatButtons', o).then(function () { toast('Saved'); }); };
       l.appendChild(c); l.appendChild(document.createTextNode(p[1])); ibg.appendChild(l);
     });
     gs.appendChild(ibg);
-    var ibh = document.createElement('div'); ibh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px 22px'; ibh.textContent = 'None of these is needed for stealth: WhatsApp\u2019s own player and viewer are covered by the receipt hooks and the receipt filter, and media WhatsApp downloads is saved automatically (Media capture below). Listen / View / Download open the saved copy, or fetch it if WhatsApp never downloaded it. \u2713 appears only on messages with a receipt still unsent; select several messages in WhatsApp to mark them in bulk. Stylized text turns formatted text into an image and adds it to your draft; its last preset and options are remembered. Link card fetches a link\u2019s preview (optionally with another click destination / domain label) and sends it to the open chat only after you confirm.'; gs.appendChild(ibh);
+    var ibh = document.createElement('div'); ibh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px 22px'; ibh.textContent = 'None of these is needed for stealth: WhatsApp\u2019s own player and viewer are covered by the receipt hooks and the receipt filter, and media WhatsApp downloads is saved automatically (Media capture below). Listen / View / Download open the saved copy, or fetch it if WhatsApp never downloaded it. \u2713 appears only on messages with a receipt still unsent; select several messages in WhatsApp to mark them in bulk. View once sends a photo, video, voice message or text (as an image) that opens once, to the open chat, only after you confirm.'; gs.appendChild(ibh);
     gs.appendChild(chk('Ask before WhatsApp\u2019s own play button on voice notes when the \u201cplayed\u201d receipt isn\u2019t blocked', prefs.guardNativePlay !== false, 'Only kicks in while WAS is still loading or if a WhatsApp update broke the hook; otherwise WhatsApp\u2019s player is already covered.', function (v) { setPref('guardNativePlay', v).then(function () { toast('Saved'); }); }));
     gs.appendChild(renderMediaCapture(chk));
     gs.appendChild(chk('Debug mode (console, DOM inspector, JS runner, tests)', state.debug, null, function (v) { setDebug(v); }));
@@ -3249,12 +3325,12 @@
   // ----- Presence & last seen -----
   function presenceStatusText() {
     var on = state.on, p = config.presence || {};
-    var online = state.waMarkers.online ? (on && p.ghost ? 'never shown online from Web' : 'normal') : 'online module not found';
+    var online = !state.waMarkers.online ? 'online module not found' : p.force === 'online' ? 'forced ONLINE' : p.force === 'offline' ? 'forced OFFLINE' : (on && p.ghost ? 'never shown online from Web' : 'normal');
     var typing = state.waMarkers.typing ? (on && p.hideTyping ? 'hidden' : 'shown') : 'typing module not found';
     return 'Online: ' + online + ' \u00b7 Typing / recording: ' + typing + ' \u00b7 ' + state.presenceBlocked + ' presence updates blocked';
   }
   function setPresence(patch) {
-    config.presence = Object.assign({ ghost: true, hideTyping: true }, config.presence || {}, patch || {});
+    config.presence = Object.assign({ ghost: true, hideTyping: true, force: 'none' }, config.presence || {}, patch || {});
     configChanged(true); applyPresence(); updateBadge();
     return Object.assign({}, config.presence);
   }
@@ -3269,6 +3345,50 @@
       return { jid: jid, online: online, lastSeen: typeof t === 'number' && t > 0 ? t * 1000 : 0 };
     });
   }
+  // WhatsApp limits, linked-device name, and what WAS keeps from leaving (wa-js analytics, preview servers).
+  function renderWaSettingsSection(sec, btn) {
+    var ws = sec('WhatsApp limits, device name & privacy');
+    var sub = function (t) { var d = document.createElement('div'); d.style.cssText = 'margin:8px 0 2px;color:#d1d7db;font-weight:600'; d.textContent = t; return d; };
+    var hint = function (t) { var d = document.createElement('div'); d.style.cssText = 'color:#8696a0;font-size:11px;margin:2px 0 4px'; d.textContent = t; return d; };
+    // limits
+    ws.appendChild(sub('Raise WhatsApp\u2019s limits'));
+    var lim = JSON.parse(JSON.stringify(prefs.limits)), lst = hint(limitsStatusText()); lst.id = 'was-limits-status';
+    [['pin', 'Pinned chats limit', 'WhatsApp\u2019s own: 3'], ['share', 'Forward / share to this many chats at once', 'WhatsApp\u2019s own: 5']].forEach(function (r) {
+      var l = document.createElement('label'); l.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#d1d7db';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.id = 'was-limit-' + r[0] + '-on'; cb.checked = !!lim[r[0]].on;
+      var sp = document.createElement('span'); sp.style.cssText = 'flex:1'; sp.textContent = r[1] + ' (' + r[2] + ')';
+      var inp = document.createElement('input'); inp.type = 'number'; inp.min = '1'; inp.max = '1000'; inp.id = 'was-limit-' + r[0]; inp.value = lim[r[0]].value; inp.style.cssText = UI_S + ';width:80px';
+      var save = function () { lim[r[0]] = { on: cb.checked, value: +inp.value }; setPref('limits', lim).then(function () { lst.textContent = limitsStatusText(); toast('Saved'); }); };
+      cb.onchange = save; inp.onchange = save;
+      l.appendChild(cb); l.appendChild(sp); l.appendChild(inp); ws.appendChild(l);
+    });
+    ws.appendChild(hint('WAS changes the numbers WhatsApp Web reads for these limits (in this browser only). Forwarding to many chats at once is what WhatsApp\u2019s spam detection looks for and can get an account restricted. Some limits are read once at start: reload WhatsApp after changing them.'));
+    ws.appendChild(lst);
+    // device name
+    ws.appendChild(sub('Linked-device name'));
+    var dv = Object.assign({}, prefs.device), cur = currentDeviceReport();
+    var dl = document.createElement('label'); dl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0;color:#d1d7db';
+    var dcb = document.createElement('input'); dcb.type = 'checkbox'; dcb.id = 'was-device-on'; dcb.checked = !!dv.on;
+    dl.appendChild(dcb); dl.appendChild(document.createTextNode('Report my own browser / platform / version to WhatsApp'));
+    ws.appendChild(dl);
+    var dg = document.createElement('div'); dg.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:2px 0 4px 22px';
+    var savedMsg = 'Saved \u2014 reload WhatsApp; to change the name on your phone, also link again';
+    [['browser', 'Browser (e.g. Chrome)'], ['os', 'Platform / OS (e.g. Windows)'], ['version', 'Version (optional)']].forEach(function (f) {
+      var i = document.createElement('input'); i.id = 'was-device-' + f[0]; i.placeholder = f[1]; i.value = dv[f[0]] || ''; i.style.cssText = UI_S + ';width:100%;box-sizing:border-box';
+      i.onchange = function () { dv[f[0]] = i.value; setPref('device', dv).then(function () { toast(savedMsg); }); };
+      dg.appendChild(i);
+    });
+    dcb.onchange = function () { dv.on = dcb.checked; setPref('device', dv).then(function () { toast(savedMsg); }); };
+    ws.appendChild(dg);
+    ws.appendChild(hint('WhatsApp Web reports this when it connects, and your phone lists linked devices by what was reported when they were linked: reload WhatsApp, then (to change the name on your phone) log out here and link again. Empty fields keep WhatsApp\u2019s own value.' +
+      (cur ? ' Reported now: ' + [cur.browser, cur.os, cur.version].filter(Boolean).join(' \u00b7 ') + '.' : '') + (deviceState.error ? ' (' + deviceState.error + ')' : '')));
+    // privacy status
+    ws.appendChild(sub('Kept from leaving'));
+    var pv = hint('wa-js analytics (Google): ' + (gaBlock.configSet ? 'switched off' : 'switch not set') + ', requests ' + (gaBlock.active ? 'blocked' : 'NOT blocked') + ' \u00b7 ' + gaBlock.blocked + ' stopped this session' +
+      '  |  wa-js link-preview servers: ' + (lpLeak.active ? 'blocked' : 'NOT blocked') + ' \u00b7 ' + lpLeak.blocked + ' stopped'); pv.id = 'was-privacy-status';
+    ws.appendChild(pv);
+    return ws;
+  }
   function renderPresenceSection(sec, btn) {
     var ps = sec('Presence & last seen', 'WhatsApp\u2019s servers hide other people\u2019s last seen and online from you while yours is set to Nobody, and no add-on can unlock that. To see theirs again: on your phone open Settings \u2192 Privacy \u2192 Last seen & online, choose My contacts (or Everyone) and set \u201cWho can see when I\u2019m online\u201d to Same as last seen. With ghost mode on, WhatsApp Web then never announces you online, so your last seen stays frozen at the last time you were online elsewhere. Using the phone app still updates it.');
     var p = config.presence || {};
@@ -3281,6 +3401,15 @@
     };
     ps.appendChild(row('Ghost mode: never show me online from WhatsApp Web', 'ghost', 'Blocks WhatsApp Web\u2019s \u201conline\u201d announcements while stealth is on. You can still read and send.'));
     ps.appendChild(row('Hide \u201ctyping\u2026\u201d and \u201crecording audio\u2026\u201d', 'hideTyping'));
+    var fr = document.createElement('label'); fr.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0;color:#d1d7db';
+    var fsp = document.createElement('span'); fsp.style.cssText = 'flex:1'; fsp.textContent = 'Force my presence';
+    var fsel = document.createElement('select'); fsel.id = 'was-presence-force'; fsel.style.cssText = UI_S;
+    [['none', 'Automatic (ghost setting above)'], ['online', 'Always online'], ['offline', 'Always offline']].forEach(function (o) { var op = document.createElement('option'); op.value = o[0]; op.textContent = o[1]; fsel.appendChild(op); });
+    fsel.value = p.force || 'none';
+    fsel.onchange = function () { setPresence({ force: fsel.value }); st.textContent = presenceStatusText(); toast('Saved'); };
+    fr.appendChild(fsp); fr.appendChild(fsel); ps.appendChild(fr);
+    var fh = document.createElement('div'); fh.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 4px'; fh.textContent = 'Applies whether stealth is on or off. Always online keeps you shown online while this WhatsApp Web tab is open and connected; when it closes or loses its connection, WhatsApp shows you offline.';
+    ps.appendChild(fh);
     var st = document.createElement('div'); st.style.cssText = 'color:#8696a0;margin:6px 0'; st.textContent = presenceStatusText(); ps.appendChild(st);
     var r2 = document.createElement('div'); r2.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center';
     var out = document.createElement('span'); out.style.cssText = 'color:#8696a0'; out.setAttribute('dir', 'auto');
@@ -3371,6 +3500,7 @@
     body.appendChild(renderGeneralSection(sec, btn));
     // Presence
     body.appendChild(renderPresenceSection(sec, btn));
+    body.appendChild(renderWaSettingsSection(sec, btn));
     // Advanced
     body.appendChild(renderAdvancedSection(sec));
     // Global
@@ -3389,7 +3519,7 @@
     });
     body.appendChild(ks);
     // Config IO
-    var ioSec = sec('Settings file', 'Export / import every setting on this page: rules, presence, theme, stealth switch, badge, in-chat buttons, stylized-text options, play guard, media capture, debug mode, history filters, export option, advanced values and Debug JS snippets (imported with autorun off). Window positions are not included. Captured history is separate (Backup & reset).');
+    var ioSec = sec('Settings file', 'Export / import every setting on this page: rules, presence, theme, stealth switch, badge, in-chat buttons, WhatsApp limits, linked-device name, play guard, media capture, debug mode, history filters, export option, advanced values and Debug JS snippets (imported with autorun off). Window positions are not included. Captured history is separate (Backup & reset).');
     body.appendChild(ioSec);
     var io = document.createElement('div'); io.style.cssText = 'display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap';
     io.appendChild(btn('Export settings', function () { exportConfig(); }));
@@ -3518,447 +3648,15 @@
   var PLAY_SEL = 'button[aria-label*="play" i], [data-testid*="play" i]';
   var TEXT_SEL = '[data-testid="selectable-text"], .selectable-text';
   var DELETED_RE = /This message was deleted|You deleted this message/i;
-  // ---------- quoteImage(): supplied by Erez, included verbatim ----------
-/**
- * Draws a stylized text image and returns it as a base64 PNG data URL.
- * @param {string|string[]} LINES  Text rows (array, or one string with \n). Long rows wrap.
- * @param {string} [NAME='You']
- * @param {number|object} OPTIONS  One of:
- *   1 or 2                       a preset as is
- *   { preset: 1, radius: 12 }    a preset with specific changes
- *   { bg: ..., text: ..., ... }  no preset: every option below must be given
- *
- *   Presets:  1 = green: wide box, 2 rows, small corners
- *             2 = pink: narrow box, 3 rows, large corners, bigger name, darker text
- *
- *   Colors (any CSS color)                              preset 1   preset 2
- *     bar, name     also 'green' | 'teal' | 'pink'        green      pink
- *     bg                                                  #f6f5f4    #f5f5f5
- *     text                                                #626262    #393939
- *     codeBg        behind `code`                         black 5.5% black 5.5%
- *     quoteBar      beside "> " quotes                    black 20%  black 20%
- *
- *   Sizes (CSS px; the PNG is this times scale)
- *     maxWidth      the box width (fixed)                  563        291
- *     shrink        true: narrow the box to fit the text   false      false
- *     maxRows       then cut with "…"; Infinity = all     2          3
- *     fontSize                                            13.6       13
- *     lineHeight                                          20         18
- *     nameSize                                            12.8       15
- *     nameWeight                                          500        600
- *     nameY         top of box to name baseline           20.5       26.33
- *     textTop       top of box to first row               27         33.4
- *     bottom        space under the last row              6.5        12.6
- *     paddingLeft                                         12         16
- *     paddingRight                                        12         8
- *     radius                                              7.5        16
- *     barWidth                                            4          4
- *     scale         image pixels per CSS px               2          3
- *     font          CSS font-family list
- *
- *   Shortcuts, each also counts as giving the options it replaces:
- *     accent        bar + name
- *     padding       paddingLeft + paddingRight
- *     width         fixed box width, instead of maxWidth
- *     height        fixed box height showing the rows that fit, instead of maxRows
- *
- *   With a preset, changing fontSize also scales lineHeight, and changing nameSize
- *   also scales nameY and textTop, unless those are given too.
- * @returns {string} "data:image/png;base64,..."
- *
- * Formatting in LINES: *bold* _italic_ ~strike~ `code` ```mono```, "- " or "* " bullets, "1. " numbers, "> " quotes
- */
-function quoteImage(LINES, NAME = 'You', OPTIONS) {
-  const EMOJI = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"';
-  const PRESETS = {
-    1: { // green
-      bar: 'green', name: 'green', bg: '#f6f5f4', text: '#626262',
-      codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)',
-      maxWidth: 563, maxRows: 2, fontSize: 13.6, lineHeight: 20,
-      nameSize: 12.8, nameWeight: 500, nameY: 20.5, textTop: 27, bottom: 6.5,
-      paddingLeft: 12, paddingRight: 12, radius: 7.5, barWidth: 4, scale: 2,
-      font: `Roboto, "Segoe UI", "Helvetica Neue", Helvetica, Arial, ${EMOJI}, sans-serif`,
-    },
-    2: { // pink
-      bar: 'pink', name: 'pink', bg: '#f5f5f5', text: '#393939',
-      codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)',
-      maxWidth: 291, maxRows: 3, fontSize: 13, lineHeight: 18,
-      nameSize: 15, nameWeight: 600, nameY: 26.33, textTop: 33.4, bottom: 12.6,
-      paddingLeft: 16, paddingRight: 8, radius: 16, barWidth: 4, scale: 3,
-      font: `-apple-system, BlinkMacSystemFont, Inter, Roboto, "Helvetica Neue", Arial, ${EMOJI}, sans-serif`,
-    },
-  };
-  const ACCENTS = { green: '#1d8755', teal: '#028377', pink: '#d42966' };
-  const COLOR_KEYS = ['bar', 'name', 'bg', 'text', 'codeBg', 'quoteBar'];
-  const ALL_KEYS = Object.keys(PRESETS[1]);
-  const SHORTCUTS = {
-    accent: ['bar', 'name'], padding: ['paddingLeft', 'paddingRight'],
-    width: ['maxWidth'], height: ['maxRows'],
-  };
-
-  // ---- Options: given values, then shortcuts, then the preset ----
-  const { preset: presetId, ...given } = Object.fromEntries(
-    Object.entries(typeof OPTIONS === 'object' ? OPTIONS ?? {} : { preset: OPTIONS })
-      .filter(([, value]) => value != null));
-  if (presetId != null && !Object.hasOwn(PRESETS, presetId)) {
-    throw new Error(`Unknown preset "${presetId}". Use 1 or 2`);
-  }
-  const preset = PRESETS[presetId];
-
-  for (const [key, value] of Object.entries(given)) {
-    if (!ALL_KEYS.includes(key) && !Object.hasOwn(SHORTCUTS, key) && key !== 'shrink') {
-      throw new Error(`Unknown option "${key}"`);
-    }
-    if (COLOR_KEYS.includes(key) || key === 'accent') {
-      const named = ['bar', 'name', 'accent'].includes(key) && Object.hasOwn(ACCENTS, value);
-      if (!named && !CSS.supports('color', value)) throw new Error(`Invalid color for ${key}: "${value}"`);
-    } else if (key === 'font') {
-      if (!CSS.supports('font-family', value)) throw new Error(`Invalid font: "${value}"`);
-    } else if (key === 'shrink') {
-      if (typeof value !== 'boolean') throw new Error(`shrink must be true or false`);
-    } else {
-      const zeroOk = /^(padding|radius|barWidth|bottom|nameY|textTop)/.test(key);
-      const ok = typeof value === 'number' && (zeroOk ? value >= 0 : value > 0) &&
-        (Number.isFinite(value) || key === 'maxRows');
-      if (!ok) throw new Error(`Invalid size for ${key}: ${value}`);
-    }
-  }
-
-  const cfg = { ...given };
-  for (const [shortcut, keys] of Object.entries(SHORTCUTS)) {
-    if (given[shortcut] == null) continue;
-    for (const key of keys) cfg[key] ??= shortcut === 'height' ? Infinity : given[shortcut];
-  }
-  if (preset) {
-    cfg.lineHeight ??= Math.round(
-      preset.lineHeight * (cfg.fontSize ?? preset.fontSize) / preset.fontSize);
-    const nameScale = (cfg.nameSize ?? preset.nameSize) / preset.nameSize;
-    cfg.nameY ??= preset.nameY * nameScale;
-    cfg.textTop ??= preset.textTop * nameScale;
-    for (const key of ALL_KEYS) cfg[key] ??= preset[key];
-  } else {
-    const missing = ALL_KEYS.filter((key) => cfg[key] == null);
-    if (missing.length) {
-      throw new Error(Object.keys(given).length
-        ? `Without a preset every option is required. Missing: ${missing.join(', ')}`
-        : 'Choose a preset (1 or 2), or give every option');
-    }
-  }
-
-  const color = Object.fromEntries(COLOR_KEYS.map((key) => {
-    const named = (key === 'bar' || key === 'name') && Object.hasOwn(ACCENTS, cfg[key]);
-    return [key, named ? ACCENTS[cfg[key]] : cfg[key]];
-  }));
-  const SCALE = cfg.scale, BAR = cfg.barWidth, RADIUS = cfg.radius;
-  const PAD_L = cfg.paddingLeft, PAD_R = cfg.paddingRight;
-  const TEXT_SIZE = cfg.fontSize, LINE_H = cfg.lineHeight;
-  const NAME_Y = cfg.nameY, TEXT_TOP = cfg.textTop, BOTTOM = cfg.bottom;
-  const MAX_W = cfg.width ?? cfg.maxWidth;
-  if (MAX_W < PAD_L + PAD_R + TEXT_SIZE) throw new Error(`Width ${MAX_W} is too small for the text`);
-  const rowsThatFit = cfg.height == null
-    ? Infinity : Math.floor((cfg.height - TEXT_TOP - BOTTOM) / LINE_H + 0.001);
-  const MAX_ROWS = Math.max(1, Math.floor(Math.min(cfg.maxRows, rowsThatFit)));
-
-  const SANS = cfg.font;
-  const MONO = `SFMono-Regular, Menlo, Consolas, "Liberation Mono", ${EMOJI}, monospace`;
-  const NAME_FONT = `${cfg.nameWeight} ${cfg.nameSize}px ${SANS}`;
-  const MAX_TEXT_W = MAX_W - PAD_L - PAD_R;
-
-  const fontOf = (s) =>
-    `${s.italic ? 'italic ' : ''}${s.bold ? 600 : 400} ${TEXT_SIZE}px ${s.mono ? MONO : SANS}`;
-
-  // Direction = first real letter (emoji, digits and punctuation are neutral)
-  const dirOf = (text) => {
-    const letter = text.match(/\p{L}/u)?.[0];
-    if (!letter) return null;
-    return /[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(letter) ? 'rtl' : 'ltr';
-  };
-
-  // User-visible characters, so emoji sequences are never cut in half
-  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-  const chars = (text) => [...segmenter.segment(text)].map((s) => s.segment);
-
-  // ---- 1. Formatting -> styled runs ----
-  // Markers count only at word edges and touching the text: 2*3*4 and a_b_c stay as typed
-  const pair = (m) =>
-    `(?<![\\p{L}\\p{N}${m}])${m}(?![\\s${m}])([^${m}\\n]*[^\\s${m}])${m}(?![\\p{L}\\p{N}${m}])`;
-  const MARKS = new RegExp(
-    '```([\\s\\S]+?)```|`([^`\\n]+)`|' + ['\\*', '_', '~'].map(pair).join('|'), 'gu');
-
-  const parse = (text, style = {}) => {
-    const runs = [];
-    let last = 0;
-    for (const m of text.matchAll(MARKS)) {
-      if (m.index > last) runs.push({ text: text.slice(last, m.index), style });
-      const [, block, code, bold, italic, strike] = m;
-      if (block) runs.push({ text: block.replace(/^\n|\n$/g, ''), style: { ...style, mono: true } });
-      else if (code) runs.push({ text: code, style: { ...style, mono: true, code: true } });
-      else if (bold) runs.push(...parse(bold, { ...style, bold: true }));
-      else if (italic) runs.push(...parse(italic, { ...style, italic: true }));
-      else runs.push(...parse(strike, { ...style, strike: true }));
-      last = m.index + m[0].length;
-    }
-    if (last < text.length) runs.push({ text: text.slice(last), style });
-    return runs;
-  };
-
-  // ---- 2. Runs -> paragraphs and characters ----
-  const paras = [{ runs: [] }];
-  for (const { text, style } of parse([LINES].flat().join('\n').replace(/\r\n?/g, '\n'))) {
-    text.split('\n').forEach((part, i) => {
-      if (i) paras.push({ runs: [] });
-      if (part) paras.at(-1).runs.push({ text: part, style });
-    });
-  }
-  for (const p of paras) {
-    const first = p.runs[0];
-    if (first && !first.style.mono) {
-      if (/^> /.test(first.text)) { p.quote = true; first.text = first.text.slice(2); }
-      first.text = first.text.replace(/^[-*] /, '• ');
-      p.marker = first.text.match(/^(?:•|\d+\.) /)?.[0];
-    }
-    p.dir = dirOf(p.runs.map((r) => r.text).join(''));
-  }
-  const fallbackDir = paras.find((p) => p.dir)?.dir ?? 'ltr';
-  const all = paras.flatMap((para) =>
-    para.runs.flatMap(({ text, style }) => chars(text).map((ch) => ({ ch, style, para }))),
-  ).slice(0, MAX_ROWS * 750); // far more than MAX_ROWS can show
-
-  // ---- 3. Let the browser do wrapping and bidi in a hidden element ----
-  const host = document.createElement('div');
-  host.style.cssText = 'all:initial;position:fixed;left:0;top:0;visibility:hidden;pointer-events:none';
-  const box = document.createElement('div');
-  box.style.cssText = `width:max-content;max-width:${MAX_TEXT_W}px;line-height:${LINE_H}px;` +
-    'white-space:pre-wrap;overflow-wrap:break-word;text-align:start';
-  host.attachShadow({ mode: 'open' }).append(box); // page CSS can't leak in
-  document.documentElement.append(host);
-
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  const markerWidth = (marker) => {
-    ctx.font = fontOf({});
-    return ctx.measureText(marker).width;
-  };
-
-  const layout = (items) => {
-    box.replaceChildren();
-    const nodes = [];
-    const shown = paras.slice(0, items.length ? paras.indexOf(items.at(-1).para) + 1 : 1);
-    if (items.length === all.length) shown.push(...paras.slice(shown.length));
-    let n = 0;
-    for (const para of shown) {
-      const indent = para.marker ? markerWidth(para.marker) : 0; // wrapped rows align with the text
-      const div = document.createElement('div');
-      div.dir = para.dir ?? fallbackDir;
-      div.style.cssText = `min-height:${LINE_H}px;font:${fontOf({})};line-height:${LINE_H}px;` +
-        `padding-inline-start:${(para.quote ? 9 : 0) + indent}px;text-indent:${-indent}px`;
-      while (n < items.length && items[n].para === para) {
-        const { style } = items[n];
-        const span = document.createElement('span');
-        span.style.font = fontOf(style);
-        span.style.lineHeight = `${LINE_H}px`;
-        span.style.verticalAlign = 'top'; // mixed fonts must not alter the row height
-        const node = document.createTextNode('');
-        let text = '';
-        for (; n < items.length && items[n].para === para && items[n].style === style; n++) {
-          nodes.push([node, text.length, (text += items[n].ch).length]);
-        }
-        node.data = text;
-        span.append(node);
-        div.append(span);
-      }
-      box.append(div);
-    }
-    const base = box.getBoundingClientRect();
-    const range = document.createRange();
-    const glyphs = items.map((item, i) => {
-      const [node, from, to] = nodes[i];
-      range.setStart(node, from);
-      range.setEnd(node, to);
-      const r = range.getBoundingClientRect();
-      return {
-        ...item, left: r.left - base.left, right: r.right - base.left, width: r.width,
-        row: Math.floor(((r.top + r.bottom) / 2 - base.top) / LINE_H),
-      };
-    });
-    return { glyphs, width: base.width, rows: Math.round(base.height / LINE_H) };
-  };
-
-  let view, rows;
-  try {
-    view = layout(all);
-    rows = Math.min(view.rows, MAX_ROWS);
-    if (view.rows > MAX_ROWS) {
-      const { width } = view;
-      let end = view.glyphs.findLastIndex((g) => g.row < MAX_ROWS) + 1;
-      do {
-        const kept = all.slice(0, end);
-        while (kept.length > 1 && /^\s+$/.test(kept.at(-1).ch)) kept.pop();
-        const { style, para } = kept.at(-1) ?? { style: {}, para: paras[0] };
-        view = layout([...kept, { ch: '…', style, para }]);
-      } while (view.rows > MAX_ROWS && --end > 0);
-      if (width >= MAX_TEXT_W - 1) view.width = Math.max(view.width, width);
-    }
-  } finally {
-    host.remove();
-  }
-
-  // ---- 4. Draw ----
-  ctx.font = NAME_FONT;
-  let name = NAME;
-  for (let c = chars(NAME); c.length && ctx.measureText(name).width > MAX_TEXT_W;) {
-    c.pop();
-    name = c.join('').trimEnd() + '…';
-  }
-
-  // Fixed width by default, so every quote image is the same size and displays
-  // consistently when sent (a sent image is scaled to the bubble, so a narrow
-  // shrink-to-fit card would balloon). shrink:true restores fit-to-text.
-  const contentW = cfg.shrink
-    ? Math.min(MAX_TEXT_W, Math.ceil(Math.max(view.width, ctx.measureText(name).width)))
-    : MAX_TEXT_W;
-  const W = contentW + PAD_L + PAD_R;
-  const H = cfg.height ?? TEXT_TOP + rows * LINE_H + BOTTOM;
-  canvas.width = Math.round(W * SCALE); // resets the context, so styles are set after this
-  canvas.height = Math.round(H * SCALE);
-  ctx.scale(SCALE, SCALE);
-
-  ctx.beginPath();
-  ctx.roundRect(0, 0, W, H, RADIUS);
-  ctx.clip();
-  ctx.fillStyle = color.bg;
-  ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = color.bar;
-  ctx.fillRect(0, 0, BAR, H);
-
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = color.name;
-  ctx.font = NAME_FONT;
-  ctx.textAlign = 'left';
-  ctx.direction = dirOf(name) ?? 'ltr';
-  ctx.fillText(name, PAD_L, NAME_Y);
-
-  // Join neighbouring characters with the same row, style and direction, so
-  // kerning and Arabic letter joining survive
-  const near = (a, b) => Math.abs(a - b) < 0.6;
-  const groups = [];
-  for (const g of view.glyphs) {
-    if (!g.width || g.row >= MAX_ROWS) continue;
-    const cur = groups.at(-1);
-    if (cur && cur.row === g.row && cur.style === g.style && cur.para === g.para) {
-      if (cur.dir !== 'rtl' && near(g.left, cur.right)) {
-        cur.text += g.ch; cur.right = g.right; cur.dir = 'ltr';
-        continue;
-      }
-      if (cur.dir !== 'ltr' && near(g.right, cur.left)) {
-        cur.text += g.ch; cur.left = g.left; cur.dir = 'rtl';
-        continue;
-      }
-    }
-    groups.push({ text: g.ch, row: g.row, style: g.style, para: g.para, left: g.left, right: g.right });
-  }
-
-  // Right-to-left rows hug the right edge even when the name is the widest part
-  const shift = contentW - view.width;
-  const isRtl = (para) => (para.dir ?? fallbackDir) === 'rtl';
-  const xOf = (g) => PAD_L + g.left + (isRtl(g.para) ? shift : 0);
-  const quoteRows = new Map();
-  ctx.fillStyle = color.codeBg; // one background per code span and row, behind the text
-  const pills = [];
-  for (const g of groups.filter((g) => g.style.code)) {
-    const cur = pills.at(-1);
-    if (cur && cur.row === g.row && cur.style === g.style) {
-      cur.left = Math.min(cur.left, g.left);
-      cur.right = Math.max(cur.right, g.right);
-    } else pills.push({ ...g });
-  }
-  for (const p of pills) {
-    ctx.beginPath();
-    ctx.roundRect(xOf(p) - 2, TEXT_TOP + 1.5 + p.row * LINE_H, p.right - p.left + 4, LINE_H - 3, 3);
-    ctx.fill();
-  }
-  for (const g of groups) {
-    const { text, row, style, para, left, right, dir } = g;
-    const x = xOf(g);
-    const y = TEXT_TOP + (row + 0.5) * LINE_H + TEXT_SIZE * 4.5 / 13.6; // baseline
-    ctx.fillStyle = color.text;
-    ctx.font = fontOf(style);
-    ctx.direction = dir ?? para.dir ?? fallbackDir;
-    ctx.fillText(text, x, y);
-    if (style.strike) ctx.fillRect(x, y - TEXT_SIZE * 0.35, right - left, TEXT_SIZE / 13.6);
-    if (para.quote) quoteRows.set(row, para);
-  }
-  ctx.fillStyle = color.quoteBar;
-  for (const [row, para] of quoteRows) {
-    ctx.fillRect(isRtl(para) ? W - PAD_R - 3 : PAD_L, TEXT_TOP + row * LINE_H, 3, LINE_H);
-  }
-
-  return canvas.toDataURL('image/png');
-}
-
-  // ---------- Stylized text: a button left of the mic that drafts an image made by quoteImage() ----------
-  // The image goes into WhatsApp's own image editor (as a pasted picture), so you can add a caption and send it
-  // yourself. Nothing is sent by WAS.
-  var STY_COLORS = ['accent', 'bar', 'name', 'bg', 'text', 'codeBg', 'quoteBar'];
-  var STY_FIELDS = [
-    // [key, label, group]
-    ['accent', 'accent (bar + name)', 'Colors'], ['bar', 'bar', 'Colors'], ['name', 'name', 'Colors'], ['bg', 'background', 'Colors'],
-    ['text', 'text', 'Colors'], ['codeBg', '`code` background', 'Colors'], ['quoteBar', '> quote bar', 'Colors'],
-    ['maxWidth', 'box width', 'Sizes (CSS px)'], ['width', 'width (shortcut for box width)', 'Sizes (CSS px)'], ['shrink', 'shrink box to fit text (true / false)', 'Sizes (CSS px)'], ['maxRows', 'max rows (Infinity = all)', 'Sizes (CSS px)'],
-    ['height', 'fixed height', 'Sizes (CSS px)'], ['fontSize', 'font size', 'Sizes (CSS px)'], ['lineHeight', 'line height', 'Sizes (CSS px)'],
-    ['nameSize', 'name size', 'Sizes (CSS px)'], ['nameWeight', 'name weight', 'Sizes (CSS px)'], ['nameY', 'name baseline', 'Sizes (CSS px)'],
-    ['textTop', 'first row top', 'Sizes (CSS px)'], ['bottom', 'space under text', 'Sizes (CSS px)'], ['padding', 'padding (both)', 'Sizes (CSS px)'],
-    ['paddingLeft', 'padding left', 'Sizes (CSS px)'], ['paddingRight', 'padding right', 'Sizes (CSS px)'], ['radius', 'corner radius', 'Sizes (CSS px)'],
-    ['barWidth', 'bar width', 'Sizes (CSS px)'], ['scale', 'scale (image px per CSS px)', 'Sizes (CSS px)'], ['font', 'font family', 'Font']
-  ];
-  var STY_KEYS = STY_FIELDS.map(function (f) { return f[0]; });
-  var STY_SHORTCUTS = ['accent', 'padding', 'width', 'height', 'shrink']; // optional even without a preset (shrink is not a shortcut, just optional)
-  // Shown as placeholders and used by "Fill from preset" (the same values quoteImage() uses).
-  var STY_PRESETS = {
-    1: { bar: 'green', name: 'green', bg: '#f6f5f4', text: '#626262', codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)', maxWidth: '563', maxRows: '2', fontSize: '13.6', lineHeight: '20',
-      nameSize: '12.8', nameWeight: '500', nameY: '20.5', textTop: '27', bottom: '6.5', paddingLeft: '12', paddingRight: '12', radius: '7.5', barWidth: '4', scale: '2',
-      font: 'Roboto, "Segoe UI", "Helvetica Neue", Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif' },
-    2: { bar: 'pink', name: 'pink', bg: '#f5f5f5', text: '#393939', codeBg: 'rgba(0, 0, 0, 0.055)', quoteBar: 'rgba(0, 0, 0, 0.2)', maxWidth: '291', maxRows: '3', fontSize: '13', lineHeight: '18',
-      nameSize: '15', nameWeight: '600', nameY: '26.33', textTop: '33.4', bottom: '12.6', paddingLeft: '16', paddingRight: '8', radius: '16', barWidth: '4', scale: '3',
-      font: '-apple-system, BlinkMacSystemFont, Inter, Roboto, "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif' }
-  };
-  function styParse(k, v) {
-    if (STY_COLORS.indexOf(k) > -1 || k === 'font') return v;
-    if (k === 'shrink') return /^(true|yes|1|on)$/i.test(v) ? true : /^(false|no|0|off)$/i.test(v) ? false : v;
-    if (/^(infinity|inf|all|\u221e)$/i.test(v)) return Infinity;
-    var n = Number(v);
-    return v !== '' && !isNaN(n) ? n : v; // anything else stays text, so quoteImage() names the bad field
-  }
-  // OPTIONS for quoteImage(): a preset number plus overrides, or (preset 0 = none) every option given.
-  function styOptions(preset, opts) {
-    var o = {};
-    Object.keys(opts || {}).forEach(function (k) { if (STY_KEYS.indexOf(k) < 0) return; var v = String(opts[k] == null ? '' : opts[k]).trim(); if (v !== '') o[k] = styParse(k, v); });
-    if (preset === 1 || preset === 2) o.preset = preset;
-    return o;
-  }
-  // Heading is optional: empty -> undefined, so quoteImage() uses its default name.
-  function styRender(text, heading, preset, opts) {
-    var h = String(heading == null ? '' : heading).trim();
-    return quoteImage(String(text == null ? '' : text), h ? h : undefined, styOptions(preset, opts));
-  }
-  function normalizeStyled(v) {
-    var o = { preset: 1, opts: {}, heading: '' };
-    if (!v || typeof v !== 'object') return o;
-    if (v.preset === 0 || v.preset === 1 || v.preset === 2) o.preset = v.preset;
-    if (typeof v.heading === 'string') o.heading = v.heading.slice(0, 200);
-    if (v.opts && typeof v.opts === 'object') STY_KEYS.forEach(function (k) { if (v.opts[k] != null && String(v.opts[k]).trim() !== '') o.opts[k] = String(v.opts[k]).slice(0, 300); });
-    return o;
-  }
-
-  // ----- the composer button -----
-  var STY_MIC_SEL = '[data-icon="ptt"], [data-icon="mic-outlined"], [data-icon="wds-ic-mic"], [data-icon="ic-mic"], [data-icon="audio-record"], button[aria-label="Voice message"], [role="button"][aria-label="Voice message"], ' +
+  // ---------- Message-bar buttons ----------
+  var MIC_SEL = '[data-icon="ptt"], [data-icon="mic-outlined"], [data-icon="wds-ic-mic"], [data-icon="ic-mic"], [data-icon="audio-record"], button[aria-label="Voice message"], [role="button"][aria-label="Voice message"], ' +
     '[data-icon="send"], [data-icon="wds-ic-send-filled"], [data-icon="send-light"], button[aria-label="Send"], [role="button"][aria-label="Send"]';
   function composerParts() {
     var foot = document.querySelector('#main footer');
     if (!foot) return null;
     var inputs = [].filter.call(foot.querySelectorAll('div[contenteditable="true"]'), function (x) { return !isOurs(x); });
     var input = inputs.filter(function (x) { return x.getAttribute('data-tab') === '10' || x.getAttribute('role') === 'textbox'; })[0] || inputs[0];
-    var micIcon = [].filter.call(foot.querySelectorAll(STY_MIC_SEL), function (x) { return !isOurs(x); })[0];
+    var micIcon = [].filter.call(foot.querySelectorAll(MIC_SEL), function (x) { return !isOurs(x); })[0];
     if (!input || !micIcon) return null;
     var mic = micIcon.closest('button, [role="button"]') || micIcon;
     if (mic.contains(input)) return null;
@@ -3970,154 +3668,11 @@ function quoteImage(LINES, NAME = 'You', OPTIONS) {
     if (!inputCell || !micCell || inputCell === micCell) return null;
     return { foot: foot, input: input, mic: mic, row: row, inputCell: inputCell, micCell: micCell };
   }
-  var STY_ICON = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" style="display:block">' +
-    '<rect x="3" y="5" width="18" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
-    '<rect x="3" y="5" width="3.2" height="14" rx="1.4" fill="currentColor"/>' +
-    '<path d="M9.5 10h7.5M9.5 14h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
-  function makeStyledBtn() {
-    var b = document.createElement('button');
-    b.type = 'button'; b.setAttribute('data-was-sty', '1'); b.title = 'Stylized text (WAS): make an image of formatted text and add it to your draft';
-    b.setAttribute('aria-label', 'Stylized text');
-    b.innerHTML = STY_ICON;
-    b.style.cssText = 'flex:none;display:flex;align-items:center;justify-content:center;width:40px;height:40px;margin:0 2px;padding:0;border:0;border-radius:50%;background:transparent;cursor:pointer;color:#8696a0;align-self:center';
-    b.onmouseenter = function () { b.style.background = 'rgba(134,150,160,.15)'; };
-    b.onmouseleave = function () { b.style.background = 'transparent'; };
-    b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); showStyledText(); });
-    return b;
-  }
-  // Sits right after the message box, so it is left of the mic and of every other icon on that side: icons WhatsApp
-  // adds later between the box and the mic push it further left instead of being covered.
-
-
-
-  // ---------- Link card: fetchLinkPreview() / LinkPreviewData supplied by Erez, included verbatim ----------
-/**
- * Website link-preview data for WhatsApp Web (via wa-js / WPP).
- *
- *   fetchLinkPreview(url, overrides?, WPP?)  -> Promise<LinkPreviewData>
- *   new LinkPreviewData(url, raw)            -> getters for a modal (title, image, …)
- *
- * Call fetchLinkPreview only after wa-js has finished loading.
- *
- * USAGE
- * -----
- *   // 1. Basic: fetch the preview WhatsApp would show for a link
- *   const p = await fetchLinkPreview('https://www.youtube.com/');
- *   console.log(p.toJSON());            // { title, description, thumbnailDataUrl, … }
- *
- *   // 2. Override the click destination (e.g. a redirect / shortener target),
- *   //    keeping the fetched title + thumbnail
- *   const p = await fetchLinkPreview('https://example.com/', {
- *     clickUrl: 'https://example.com/landing',
- *   });
- *   console.log(p.url);                 // "https://example.com/landing"
- *
- *   // 3. Override the domain label shown in the modal
- *   const p = await fetchLinkPreview('https://example.com/', { domain: 'example.com' });
- *   console.log(p.domain);              // "example.com"
- *
- *   // 4. Both at once
- *   const p = await fetchLinkPreview('https://example.com/', {
- *     clickUrl: 'https://example.com/go',
- *     domain:   'example.com',
- *   });
- *
- *   // 5. Pass an explicit WPP handle (e.g. Tampermonkey @grant unsafeWindow)
- *   const p = await fetchLinkPreview('https://example.com/', {}, unsafeWindow.WPP);
- *
- *   // Always guard the call — some sites return no preview:
- *   try { const p = await fetchLinkPreview(url); }
- *   catch (e) { console.warn('No preview:', e.message); }
- */
-
-// ---- Fetch: thin wrapper over wa-js ----
-// overrides: { clickUrl?: string, domain?: string }  (both optional)
-async function fetchLinkPreview(url, overrides = {}, WPP = globalThis.WPP) {
-  const { clickUrl, domain } = overrides;
-
-  const fns = WPP?.whatsapp?.functions;
-  if (!fns?.fetchLinkPreview || !fns?.findFirstWebLink) {
-    throw new Error('wa-js (WPP) is not loaded, or its link-preview functions are unavailable');
-  }
-  if (!isHttpUrl(url)) throw new Error(`Not an http(s) URL: "${url}"`);
-  if (clickUrl != null && !isHttpUrl(clickUrl)) throw new Error(`Not an http(s) clickUrl: "${clickUrl}"`);
-
-  // WhatsApp expects its own parsed link object, not a string
-  const link = fns.findFirstWebLink(url);
-  if (!link) throw new Error(`WhatsApp did not recognise a link in "${url}"`);
-
-  // Resolves to null or { url, data: { title, description, thumbnail, … } }
-  const result = await fns.fetchLinkPreview(link);
-  if (!result?.data) throw new Error(`No preview returned for ${url}`);
-
-  const raw = domain != null ? { ...result.data, domain } : result.data;
-  return new LinkPreviewData(clickUrl ?? url, raw);
-}
-
-// ---- Data holder with getters (for a modal, etc.) ----
-class LinkPreviewData {
-  #url; #raw;
-  constructor(url, raw) {
-    if (!isHttpUrl(url)) throw new Error(`Not an http(s) URL: "${url}"`);
-    this.#url = url;
-    this.#raw = raw ?? {};
-  }
-  get url() { return this.#url; }                         // click destination
-  get domain() { return this.#raw.domain ?? domainOf(this.#url); }
-  get canonicalUrl() { return this.#raw.canonicalUrl ?? null; }
-  get matchedText() { return this.#raw.matchedText ?? null; }
-  get title() { return this.#raw.title ?? null; }
-  get description() { return this.#raw.description ?? null; }
-  get type() { return this.#raw.richPreviewType ?? this.#raw.previewType ?? null; }
-  get thumbnailWidth() { return this.#raw.thumbnailWidth ?? null; }
-  get thumbnailHeight() { return this.#raw.thumbnailHeight ?? null; }
-  // base64 jpeg (or already a data URL) -> usable as <img src>
-  get thumbnailDataUrl() {
-    const t = this.#raw.thumbnailHQ || this.#raw.thumbnail || this.#raw.jpegThumbnail;
-    if (!t || typeof t !== 'string') return null;
-    return t.startsWith('data:') ? t : `data:image/jpeg;base64,${t}`;
-  }
-  get raw() { return this.#raw; }                         // untouched preview data
-  // plain object a modal can bind to
-  toJSON() {
-    return {
-      url: this.url, domain: this.domain, canonicalUrl: this.canonicalUrl,
-      matchedText: this.matchedText, title: this.title, description: this.description,
-      type: this.type, thumbnailDataUrl: this.thumbnailDataUrl,
-      thumbnailWidth: this.thumbnailWidth, thumbnailHeight: this.thumbnailHeight,
-    };
-  }
-}
-
-// ---- helpers ----
-function isHttpUrl(u) {
-  try { const x = new URL(u); return x.protocol === 'http:' || x.protocol === 'https:'; }
-  catch { return false; }
-}
-function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
-
-  // ----- link card: button (left of Stylized text), dialog, send -----
-  var CARD_THUMB_KEYS = ['thumbnail', 'thumbnailHQ', 'thumbnailDirectPath', 'thumbnailSha256', 'thumbnailEncSha256', 'mediaKey', 'mediaKeyTimestamp', 'thumbnailWidth', 'thumbnailHeight'];
-  function makeCardBtn() {
-    var b = document.createElement('div');
-    b.setAttribute('data-was-card', '1'); b.setAttribute('role', 'button'); b.tabIndex = 0;
-    b.title = 'Link card (WAS) \u2014 make a link preview card (fetched or your own) and send it';
-    b.setAttribute('aria-label', 'Link card (WAS)');
-    b.style.cssText = 'width:40px;height:40px;flex:none;display:flex;align-items:center;justify-content:center;border-radius:50%;cursor:pointer;color:#8696a0;margin:0 2px';
-    b.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="5.5" y="6.5" width="6" height="5" rx="1" fill="currentColor" opacity=".55"/><path d="M13.5 7.5h5M13.5 10.5h4M5.5 14.5h13M5.5 17h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-    b.onmouseenter = function () { b.style.background = 'rgba(134,150,160,.15)'; };
-    b.onmouseleave = function () { b.style.background = ''; };
-    var open = function (e) { e.preventDefault(); e.stopPropagation(); showLinkCard(); };
-    b.addEventListener('click', open, true);
-    b.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') open(e); }, true);
-    b.addEventListener('mousedown', function (e) { e.preventDefault(); }, true); // keep the message box's focus / draft
-    return b;
-  }
-  // Both message-bar buttons, in order, right after the message box: [box][link card][stylized text][WhatsApp's icons…][mic].
-  // A new WhatsApp icon on that side therefore pushes them left instead of being covered.
+  // WAS's message-bar button sits right after the message box: [box][view once][WhatsApp's icons…][mic].
+  // A new WhatsApp icon on that side therefore pushes it left instead of being covered.
   function ensureComposerBtns() {
     var cb = prefs.chatButtons || {};
-    var specs = [['card', 'data-was-card', makeCardBtn], ['styled', 'data-was-sty', makeStyledBtn]];
+    var specs = [['viewonce', 'data-was-vo', makeVoBtn]];
     var p = composerParts();
     var prev = p && p.inputCell, color = null;
     if (p) try { var c = getComputedStyle(p.mic).color; if (c && c !== 'rgba(0, 0, 0, 0)') color = c; } catch (e) {}
@@ -4132,7 +3687,242 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
       prev = btn;
     });
   }
-  function ensureStyledBtn() { ensureComposerBtns(); }
+
+  // ---------- Contact info (metadata) ----------
+  // Platform from a message id, the rule wa-js getPlatformFromMessage uses: Android ids are longer than 21 chars,
+  // iPhone ids start 3A, WhatsApp Web / Desktop ids start 3EB0. A heuristic: it tells the device that sent that message.
+  function platformOfMsgId(id) {
+    var s = String(id && (id.id || id) || ''); var p = s.split('_'); s = p.length >= 3 ? p[2] : s;
+    if (s.length > 21) return 'android';
+    if (/^3A/.test(s)) return 'iphone';
+    if (/^3EB0/.test(s)) return 'web';
+    return 'unknown';
+  }
+  function settle(p, ms) {
+    return new Promise(function (res) {
+      var t = setTimeout(function () { res({ error: 'no answer within ' + Math.round(ms / 1000) + ' s' }); }, ms);
+      Promise.resolve().then(p).then(function (v) { clearTimeout(t); res({ value: v }); }, function (e) { clearTimeout(t); res({ error: String(e && e.message || e) }); });
+    });
+  }
+  // Everything WhatsApp gives you about one person. Server lookups are the ones WhatsApp itself makes when you open
+  // their profile; they do not notify the person.
+  function contactInfo(jid) {
+    var W = window.WPP, C = W && W.contact;
+    jid = normJid(jid);
+    if (!jid) return Promise.reject(new Error('Enter a number, or open a 1:1 chat'));
+    if (!C) return Promise.reject(new Error('wa-js contact functions unavailable'));
+    var out = { jid: jid };
+    var model = null; try { model = C.get ? C.get(jid) : null; } catch (e) {}
+    if (model) {
+      out.name = model.name || null; out.pushname = model.pushname || model.notifyName || null; out.verifiedName = model.verifiedName || null;
+      out.savedContact = !!model.isMyContact; out.business = !!model.isBusiness; out.enterprise = !!model.isEnterprise;
+    }
+    var jobs = {
+      exists: function () { return C.queryExists(jid); },
+      about: function () { return C.getStatus(jid); },
+      ids: function () { return C.getPnLidEntry ? C.getPnLidEntry(jid) : null; },
+      photo: function () { return C.getProfilePictureUrl(jid); },
+      groups: function () { return C.getCommonGroups(jid); },
+      blocked: function () { return W.blocklist && W.blocklist.isBlocked ? W.blocklist.isBlocked(jid) : null; },
+      lastSeen: function () { return jidKind(jid) === 'dm' ? checkLastSeen(jid) : null; }
+    };
+    var keys = Object.keys(jobs);
+    return Promise.all(keys.map(function (k) { return settle(jobs[k], 12000); })).then(function (rs) {
+      var r = {}; keys.forEach(function (k, i) { r[k] = rs[i]; });
+      var ex = r.exists.value;
+      out.onWhatsApp = r.exists.error ? 'unknown (' + r.exists.error + ')' : !!ex;
+      if (ex) {
+        if (ex.lid) out.lid = serialize(ex.lid);
+        if (ex.biz != null) out.business = !!ex.biz;
+        if (ex.disappearingMode) out.defaultDisappearing = ex.disappearingMode.duration ? Math.round(ex.disappearingMode.duration / 86400 * 10) / 10 + ' days' : 'off';
+      }
+      var ids = r.ids.value;
+      if (ids) { if (ids.phoneNumber) out.phoneNumber = serialize(ids.phoneNumber); if (ids.lid) out.lid = serialize(ids.lid); }
+      var ab = r.about.value;
+      out.about = r.about.error ? 'not visible (' + r.about.error + ')' : ab && ab.status != null ? String(ab.status) : 'not visible';
+      out.profilePhoto = r.photo.value ? 'yes' : r.photo.error ? 'not visible' : 'none or hidden';
+      var gs = r.groups.value;
+      if (Array.isArray(gs)) out.commonGroups = gs.map(function (g) { var id = serialize(g && (g.id || g)); var ch = W.chat && W.chat.get && W.chat.get(id); return (ch && (ch.formattedTitle || ch.name)) || id; });
+      if (r.blocked.value != null) out.blockedByYou = !!r.blocked.value;
+      var ls = r.lastSeen.value;
+      if (ls) out.lastSeen = ls.online ? 'online now' : ls.lastSeen ? fmt(ls.lastSeen) : 'not visible';
+      // platforms seen on their recent messages (loaded in WhatsApp Web)
+      var alt = [jid, out.lid, out.phoneNumber].filter(Boolean), counts = {}, latest = null;
+      try {
+        var store = W.whatsapp && W.whatsapp.MsgStore;
+        (store && store.getModelsArray ? store.getModelsArray() : []).forEach(function (m) {
+          if (!m || !m.id || m.id.fromMe) return;
+          var from = serialize(m.author || m.id.participant || m.id.remote);
+          if (alt.indexOf(from) < 0) return;
+          var pf = platformOfMsgId(m.id.id || serialize(m.id));
+          counts[pf] = (counts[pf] || 0) + 1;
+          if (!latest || (m.t || 0) > latest.t) latest = { t: m.t || 0, platform: pf };
+        });
+      } catch (e) {}
+      out.platform = latest ? latest.platform + ' (their newest loaded message, ' + fmt(latest.t * 1000) + ')' : 'unknown (no message from them is loaded)';
+      if (Object.keys(counts).length) out.platformsSeen = counts;
+      if (W.contact.getBusinessProfile && out.business) {
+        return settle(function () { return W.contact.getBusinessProfile(jid); }, 12000).then(function (b) {
+          var v = b.value;
+          if (v) out.businessProfile = { description: v.description || null, category: (v.categories || []).map(function (c) { return c.localized_display_name || c.id; }).join(', ') || null,
+            website: (v.website || []).join(' ') || null, email: v.email || null, address: v.address || null };
+          return out;
+        });
+      }
+      return out;
+    });
+  }
+  var INFO_LABELS = [['name', 'Saved name'], ['pushname', 'Their WhatsApp name'], ['verifiedName', 'Verified business name'], ['phoneNumber', 'Phone number id'], ['lid', 'LID'],
+    ['onWhatsApp', 'On WhatsApp'], ['platform', 'Platform'], ['platformsSeen', 'Platforms on loaded messages'], ['lastSeen', 'Last seen'], ['about', 'About'],
+    ['profilePhoto', 'Profile photo'], ['business', 'Business account'], ['enterprise', 'Enterprise'], ['businessProfile', 'Business profile'],
+    ['defaultDisappearing', 'Default disappearing messages'], ['commonGroups', 'Groups in common'], ['savedContact', 'In your contacts'], ['blockedByYou', 'Blocked by you'], ['jid', 'Chat id']];
+  function showContactInfo(jid) {
+    jid = normJid(jid);
+    if (!jid) { var ac = activeChatInfo(); jid = ac && jidKind(ac.id) === 'dm' ? ac.id : ''; }
+    if (!jid) { waInfo('Enter a number in the box, or open a 1:1 chat first.'); return null; }
+    var box = document.createElement('div'); box.className = 'was-root';
+    box.style.cssText = 'background:#0b141a;color:#e9edef;width:520px;max-width:95vw;max-height:90vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+    box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><b style="flex:1">Contact info</b></div>' +
+      '<div id="was-info-body" style="padding:12px"><div style="color:#8696a0">Looking up ' + esc(personText(jid)) + '\u2026</div></div>';
+    var w = overlay('wa-stealth-info', box);
+    shieldKeys(box);
+    var body = box.querySelector('#was-info-body');
+    contactInfo(jid).then(function (info) {
+      body.innerHTML = '';
+      var note = document.createElement('div'); note.style.cssText = 'color:#8696a0;font-size:11px;margin-bottom:8px';
+      note.textContent = 'From WhatsApp (the same lookups it makes when you open a profile; the person is not notified). Platform is read from their message ids: it shows the device that sent each message.';
+      body.appendChild(note);
+      var tb = document.createElement('table'); tb.id = 'was-info-table'; tb.style.cssText = 'width:100%;border-collapse:collapse';
+      INFO_LABELS.forEach(function (l) {
+        var v = info[l[0]]; if (v == null || v === '' || (Array.isArray(v) && !v.length)) return;
+        if (typeof v === 'boolean') v = v ? 'yes' : 'no';
+        else if (Array.isArray(v)) v = v.join(', ');
+        else if (typeof v === 'object') v = Object.keys(v).filter(function (k) { return v[k] != null; }).map(function (k) { return k + ': ' + v[k]; }).join(' \u00b7 ');
+        var tr = document.createElement('tr'); tr.setAttribute('data-info', l[0]);
+        var a = document.createElement('td'); a.style.cssText = 'color:#8696a0;padding:3px 8px 3px 0;vertical-align:top;white-space:nowrap'; a.textContent = l[1];
+        var b = document.createElement('td'); b.style.cssText = 'padding:3px 0;word-break:break-word'; b.setAttribute('dir', 'auto'); b.textContent = String(v);
+        tr.appendChild(a); tr.appendChild(b); tb.appendChild(tr);
+      });
+      body.appendChild(tb);
+      var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:10px';
+      var cp = document.createElement('button'); cp.textContent = 'Copy JSON'; cp.style.cssText = UI_B; cp.onclick = function () { copyText(JSON.stringify(info, null, 2)).then(function () { toast('Copied'); }); };
+      acts.appendChild(cp); body.appendChild(acts);
+    }, function (e) { body.textContent = String(e && e.message || e); });
+    return w;
+  }
+
+  // ---------- WhatsApp limits (pinned chats, forward / share) ----------
+  // WhatsApp Web reads its limits through getABPropConfigValue(name). WAS wraps that function in WhatsApp's own module
+  // (as wa-js does for the settings it changes) and, for names that are clearly a pinned-chat or forward / share limit
+  // and hold a number, returns your value. Every name it changes is recorded, so Settings shows whether it took effect.
+  var abState = { installed: false, error: null, seen: {}, overridden: {} };
+  var AB_RULES = {
+    pin: function (n) { return /pin/i.test(n) && /(chat|thread)/i.test(n) && /(limit|max|count|cap)/i.test(n); },
+    share: function (n) { return /(forward|multicast|share)/i.test(n) && /(limit|max|cap|count)/i.test(n) && !/(score|frequent|freq|threshold|time|ttl|size|byte|mb|duration|ms|sec)/i.test(n); }
+  };
+  function abDecide(name, v) {
+    var n = String(name);
+    if (!abState.seen[n]) abState.seen[n] = { value: v, count: 0 };
+    abState.seen[n].count++; abState.seen[n].value = v;
+    if (typeof v !== 'number') return v;
+    var L = prefs.limits || {};
+    for (var k in AB_RULES) {
+      if (!AB_RULES[k](n)) continue;
+      var c = L[k];
+      if (c && c.on && typeof c.value === 'number') { abState.overridden[n] = { kind: k, whatsapp: v, now: c.value }; return c.value; }
+      delete abState.overridden[n];
+      return v;
+    }
+    return v;
+  }
+  function installAbOverride() {
+    if (abState.installed) return true;
+    try {
+      var W = window.WPP, wa = W && W.whatsapp, fn = wa && wa.functions && wa.functions.getABPropConfigValue, map = wa && wa._moduleIdMap, L = W && W.loader;
+      if (typeof fn !== 'function' || !map || !L || typeof L.loadModule !== 'function') { abState.error = 'WhatsApp\u2019s settings function was not found'; return false; }
+      var id = map.get(fn); if (id == null) { abState.error = 'its module was not found'; return false; }
+      var mod = L.loadModule(id), holder = null, key = null;
+      [mod, mod && mod.default].forEach(function (o) {
+        if (!o || holder) return;
+        try { Object.keys(o).forEach(function (k) { if (!holder) { var v; try { v = o[k]; } catch (e) {} if (v === fn) { holder = o; key = k; } } }); } catch (e) {}
+      });
+      if (!holder && mod && typeof mod.getABPropConfigValue === 'function') { holder = mod; key = 'getABPropConfigValue'; }
+      if (!holder) { abState.error = 'the function is not on its module'; return false; }
+      var orig = holder[key];
+      var wrapped = function (name) { var v = orig.apply(this, arguments); try { return abDecide(name, v); } catch (e) { return v; } };
+      wrapped.__waStealth = true;
+      holder[key] = wrapped;
+      if (holder[key] !== wrapped) { abState.error = 'the function could not be replaced'; return false; }
+      try { map.set(wrapped, id); } catch (e) {}
+      abState.installed = true; abState.error = null;
+      log('WhatsApp limits: settings lookup wrapped (module ' + id + ')');
+      return true;
+    } catch (e) { abState.error = String(e && e.message || e); return false; }
+  }
+  function limitsStatusText() {
+    if (!abState.installed) return 'Not active yet' + (abState.error ? ': ' + abState.error : ' (WhatsApp is still loading)');
+    var ov = Object.keys(abState.overridden), L = prefs.limits || {};
+    var parts = ['pin', 'share'].map(function (k) {
+      var names = ov.filter(function (n) { return abState.overridden[n].kind === k; });
+      var label = k === 'pin' ? 'Pinned chats' : 'Forward / share';
+      if (!L[k] || !L[k].on) return label + ': off';
+      return names.length ? label + ': ' + names.map(function (n) { return n + ' ' + abState.overridden[n].whatsapp + ' \u2192 ' + abState.overridden[n].now; }).join(', ')
+        : label + ': WhatsApp has not asked for this limit yet (pin a chat / open Forward, then reopen Settings; a reload may be needed)';
+    });
+    return parts.join(' \u00b7 ');
+  }
+
+  // ---------- Linked-device name (what WhatsApp Web reports as its browser / OS / version) ----------
+  // WhatsApp Web describes itself from one module's info() (the one wa-js changes for its deviceName option). WAS wraps
+  // that info() when WhatsApp loads, before it connects. Your phone lists linked devices by what was reported when they
+  // were linked, so a change shows there after you link again.
+  var deviceState = { applied: false, error: null, reported: null };
+  function deviceCfg() {
+    var d = prefsLoadedOnce ? prefs.device : null;
+    if (!d) try { d = JSON.parse(localStorage.getItem('was.device') || 'null'); } catch (e) {}
+    return d && typeof d === 'object' ? d : { on: false };
+  }
+  function applyDeviceName() {
+    try {
+      var L = window.WPP && window.WPP.loader;
+      if (!L || typeof L.search !== 'function') { deviceState.error = 'wa-js loader unavailable'; return false; }
+      var m = L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; });
+      if (!m) { deviceState.error = 'WhatsApp\u2019s device-info module was not found'; return false; }
+      var D = m.default, orig = D.info.__wasOrig || D.info;
+      var wrapped = function () {
+        var base = orig.apply(this, arguments), c = deviceCfg();
+        if (!c.on || !base || typeof base !== 'object') return base;
+        var o = Object.assign({}, base);
+        if (c.browser) o.name = String(c.browser);
+        if (c.os) o.os = String(c.os);
+        if (c.version) o.version = String(c.version);
+        return o;
+      };
+      wrapped.__wasOrig = orig; wrapped.__waStealth = true;
+      D.info = wrapped;
+      deviceState.applied = D.info === wrapped; deviceState.error = deviceState.applied ? null : 'info() could not be replaced';
+      try { var r = orig.call(D); deviceState.reported = { browser: r && r.name, os: r && r.os, version: r && r.version }; } catch (e) {}
+      return deviceState.applied;
+    } catch (e) { deviceState.error = String(e && e.message || e); return false; }
+  }
+  function currentDeviceReport() { try { var L = window.WPP && window.WPP.loader, m = L && L.search(function (x) { return x && x.default && typeof x.default.info === 'function' && x.default.hardRefresh; }); var r = m && m.default.info(); return r ? { browser: r.name, os: r.os, version: r.version } : null; } catch (e) { return null; } }
+  // WhatsApp asks info() while it connects, right after wa-js injects: wrap it then (WAS runs before that).
+  try { if (window.WPP && window.WPP.loader && typeof window.WPP.loader.onInjected === 'function') window.WPP.loader.onInjected(function () { applyDeviceName(); }); } catch (e) {}
+
+  // ----- View once: photo / video / voice message / text (as an image), sent to the open chat -----
+  // WhatsApp's view once covers photos, videos and voice messages. wa-js sendFileMessage passes isViewOnce only for an
+  // explicit type 'image' / 'video', or 'audio' with isPtt (a voice message); it ignores it for documents, stickers and
+  // plain audio. Text has no view once of its own, so it goes as a plain image of the text (voTextImage).
+  // Voice messages must be Ogg Opus to play on phones: any recording or audio file is re-encoded here (WebCodecs).
+  var VO_ICON = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3.2 2.2"/><path d="M12.6 7.5v9h-1.8v-6.9l-1.9.8V8.7l3-1.2z" fill="currentColor"/></svg>';
+  var VO_KINDS = { image: 'photo', video: 'video', voice: 'voice message', text: 'text (as an image)' };
+  function voKindOf(file) {
+    var t = String(file && file.type || '').toLowerCase();
+    if (/^image\//.test(t)) return 'image';
+    if (/^video\//.test(t)) return 'video';
+    if (/^audio\//.test(t)) return 'voice';
+    return null;
+  }
   function activeChatInfo() {
     try {
       var ac = window.WPP && window.WPP.chat && window.WPP.chat.getActiveChat && window.WPP.chat.getActiveChat();
@@ -4141,461 +3931,302 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
       return { id: id, name: String(ac.formattedTitle || ac.name || (ac.contact && (ac.contact.name || ac.contact.pushname)) || id) };
     } catch (e) { return null; }
   }
-  // The preview the attached fetchLinkPreview() would give for these overrides, built from an already fetched preview
-  // (same checks, same result), so changing the click link / domain needs no second fetch.
-  // A card has two links. click = the link in the message (matchedText): where the card leads.
-  // shown = the link on the card (canonicalUrl): any link or domain; empty = the click destination.
-  function cardNormUrl(u) { u = String(u == null ? '' : u).trim(); return u && !/^[a-z][a-z0-9+.-]*:/i.test(u) ? 'https://' + u.replace(/^\/+/, '') : u; }
-  function cardShownUrl(shown, click) { var v = String(shown == null ? '' : shown).trim(); return v ? cardNormUrl(v) : click; }
-  function cardShownDomain(shown, click) {
-    var v = String(shown == null ? '' : shown).trim();
-    if (!v) return domainOf(click);
-    // the host part as typed (any text, even one that isn't a valid host name), like domainOf() without URL parsing
-    var h = v.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].replace(/^[^@]*@/, '');
-    return h.replace(/^www\./i, '') || v;
+  // --- Ogg Opus writer (RFC 7845): OpusHead + OpusTags pages, then one Opus packet per page ---
+  var OGG_CRC = (function () {
+    var t = new Uint32Array(256);
+    for (var i = 0; i < 256; i++) { var r = i << 24; for (var j = 0; j < 8; j++) r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0; t[i] = r >>> 0; }
+    return t;
+  })();
+  function oggPage(packet, granule, serial, seq, flags) {
+    var segs = []; var n = packet.length;
+    while (n >= 255) { segs.push(255); n -= 255; }
+    segs.push(n);
+    if (segs.length > 255) throw new Error('Ogg packet too large');
+    var h = new Uint8Array(27 + segs.length + packet.length), dv = new DataView(h.buffer);
+    h.set([0x4f, 0x67, 0x67, 0x53], 0); h[4] = 0; h[5] = flags;
+    dv.setUint32(6, granule % 4294967296, true); dv.setUint32(10, Math.floor(granule / 4294967296), true);
+    dv.setUint32(14, serial, true); dv.setUint32(18, seq, true); dv.setUint32(22, 0, true);
+    h[26] = segs.length; h.set(segs, 27); h.set(packet, 27 + segs.length);
+    var crc = 0;
+    for (var i = 0; i < h.length; i++) crc = ((crc << 8) ^ OGG_CRC[((crc >>> 24) ^ h[i]) & 0xff]) >>> 0;
+    dv.setUint32(22, crc, true);
+    return h;
   }
-  // Dialog fields -> the attached LinkPreviewData, so its getters / toJSON() describe exactly what is sent.
-  // s: { click, shown, title, description, image: { thumb, hq, w, h, keys, custom } | null, richPreviewType, doNotPlayInline }
-  function cardModel(s) {
-    var click = cardNormUrl(s.click);
-    if (!click) throw new Error('Enter the click destination, or fetch a link');
-    if (!isHttpUrl(click)) throw new Error('Not an http(s) URL: "' + click + '"');
-    var img = s.image || {}, raw = {
-      title: s.title ? String(s.title) : null, description: s.description ? String(s.description) : null,
-      canonicalUrl: cardShownUrl(s.shown, click), matchedText: click, domain: cardShownDomain(s.shown, click),
-      richPreviewType: typeof s.richPreviewType === 'number' ? s.richPreviewType : 0, doNotPlayInline: s.doNotPlayInline != null ? !!s.doNotPlayInline : true,
-      thumbnail: img.thumb || null, thumbnailHQ: img.hq || null, thumbnailWidth: img.hq && img.w || null, thumbnailHeight: img.hq && img.h || null
-    };
-    if (img.keys) Object.keys(img.keys).forEach(function (k) { raw[k] = img.keys[k]; });
-    if (img.custom) raw.customImage = true;
-    return new LinkPreviewData(click, raw);
+  function opusHead(channels, preSkip, rate) {
+    var b = new Uint8Array(19), dv = new DataView(b.buffer);
+    b.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0); b[8] = 1; b[9] = channels;
+    dv.setUint16(10, preSkip, true); dv.setUint32(12, rate, true); dv.setInt16(16, 0, true); b[18] = 0;
+    return b;
   }
-  function cardFetch(url) {
-    url = cardNormUrl(url);
-    var t = new Promise(function (res, rej) { setTimeout(function () { rej(new Error('No preview within 15 s for ' + url)); }, 15000); });
-    return Promise.race([fetchLinkPreview(url, {}, window.WPP), t]);
+  function opusTags() {
+    var vendor = new TextEncoder().encode('WAS'), b = new Uint8Array(8 + 4 + vendor.length + 4), dv = new DataView(b.buffer);
+    b.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73], 0); dv.setUint32(8, vendor.length, true); b.set(vendor, 12); dv.setUint32(12 + vendor.length, 0, true);
+    return b;
   }
-  var CARD_MEDIA_KEYS = ['thumbnailDirectPath', 'thumbnailSha256', 'thumbnailEncSha256', 'mediaKey', 'mediaKeyTimestamp'];
-  // Fetched preview -> image the dialog can show / send (WhatsApp's own upload keys kept with their image).
-  function cardImageFromRaw(raw) {
-    raw = raw || {};
-    var strip = function (v) { return typeof v === 'string' && v ? v.replace(/^data:[^,]*,/, '') : null; };
-    var thumb = strip(raw.thumbnail) || strip(raw.jpegThumbnail), hq = strip(raw.thumbnailHQ);
-    if (!thumb && !hq) return null;
-    var keys = null;
-    if (hq && raw.mediaKey && raw.thumbnailDirectPath) { keys = {}; CARD_MEDIA_KEYS.forEach(function (k) { if (raw[k] != null) keys[k] = raw[k]; }); }
-    return { thumb: thumb || null, hq: hq, w: raw.thumbnailWidth || null, h: raw.thumbnailHeight || null, keys: keys, custom: false };
+  // Any audio Chrome can decode (a recording, mp3, m4a, wav, ogg...) -> mono 48 kHz Ogg Opus voice message.
+  function audioToVoiceOgg(blob) {
+    if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return Promise.reject(new Error('This browser cannot encode Opus (WebCodecs AudioEncoder missing)'));
+    var RATE = 48000;
+    return blob.arrayBuffer().then(function (buf) {
+      var AC = window.AudioContext || window.webkitAudioContext, ctx = new AC();
+      return ctx.decodeAudioData(buf).then(function (ab) { try { ctx.close(); } catch (e) {} return ab; }, function (e) { try { ctx.close(); } catch (x) {} throw new Error('Could not read that audio (' + String(e && e.message || e) + ')'); });
+    }).then(function (ab) {
+      if (!ab.duration || ab.duration < 0.2) throw new Error('The audio is too short');
+      var off = new OfflineAudioContext(1, Math.ceil(ab.duration * RATE), RATE), src = off.createBufferSource();
+      src.buffer = ab; src.connect(off.destination); src.start();
+      return off.startRendering();
+    }).then(function (mono) {
+      var pcm = mono.getChannelData(0), total = pcm.length, packets = [], desc = null, failed = null;
+      return AudioEncoder.isConfigSupported({ codec: 'opus', sampleRate: RATE, numberOfChannels: 1, bitrate: 32000 }).then(function (sup) {
+        if (!sup || !sup.supported) throw new Error('This browser cannot encode Opus');
+        return new Promise(function (res, rej) {
+          var enc = new AudioEncoder({
+            output: function (chunk, meta) {
+              var d = new Uint8Array(chunk.byteLength); chunk.copyTo(d); packets.push({ data: d, frames: Math.round((chunk.duration || 20000) * RATE / 1e6) });
+              if (meta && meta.decoderConfig && meta.decoderConfig.description && !desc) desc = new Uint8Array(meta.decoderConfig.description.buffer ? meta.decoderConfig.description.buffer : meta.decoderConfig.description);
+            },
+            error: function (e) { failed = e; }
+          });
+          enc.configure({ codec: 'opus', sampleRate: RATE, numberOfChannels: 1, bitrate: 32000 });
+          var STEP = RATE; // feed one second at a time
+          for (var i = 0; i < total; i += STEP) {
+            var part = pcm.subarray(i, Math.min(total, i + STEP));
+            var ad = new AudioData({ format: 'f32', sampleRate: RATE, numberOfFrames: part.length, numberOfChannels: 1, timestamp: Math.round(i * 1e6 / RATE), data: part });
+            enc.encode(ad); ad.close();
+          }
+          enc.flush().then(function () { enc.close(); if (failed) rej(failed); else res(); }, rej);
+        });
+      }).then(function () {
+        if (!packets.length) throw new Error('The Opus encoder produced nothing');
+        // pre-skip: from the encoder's own OpusHead when it gives one, else libopus' usual 312 samples at 48 kHz
+        var preSkip = 312;
+        if (desc && desc.length >= 12 && String.fromCharCode.apply(null, desc.subarray(0, 8)) === 'OpusHead') preSkip = desc[10] | (desc[11] << 8);
+        var serial = (Math.random() * 0xffffffff) >>> 0, pages = [oggPage(opusHead(1, preSkip, RATE), 0, serial, 0, 0x02), oggPage(opusTags(), 0, serial, 1, 0)];
+        var gran = preSkip;
+        packets.forEach(function (p, i) {
+          gran += p.frames;
+          var last = i === packets.length - 1;
+          pages.push(oggPage(p.data, last ? preSkip + total : gran, serial, i + 2, last ? 0x04 : 0));
+        });
+        return { blob: new Blob(pages, { type: 'audio/ogg; codecs=opus' }), seconds: total / RATE };
+      });
+    });
   }
-  // Your own image -> the two JPEGs wa-js makes for a preview: a 140 x 140 centre crop (always sent) and a larger
-  // one (sent as the HQ image when it is at least 140 x 100 and WhatsApp accepts the upload).
-  function cardImageFromBlob(blob) {
+  // Text -> a plain PNG of it (WhatsApp-bubble colours, wrapped, right-to-left aware), for a view once image.
+  function voTextImage(text) {
     return new Promise(function (res, rej) {
-      if (!blob || !/^image\//i.test(blob.type || '')) return rej(new Error('That is not an image'));
-      var u = URL.createObjectURL(blob), im = new Image();
-      im.onload = function () {
-        try {
-          var W0 = im.naturalWidth, H0 = im.naturalHeight; if (!W0 || !H0) throw new Error('The image is empty');
-          var S = 140, c = document.createElement('canvas'); c.width = S; c.height = S;
-          var x = c.getContext('2d'), m = Math.min(W0, H0);
-          x.fillStyle = '#fff'; x.fillRect(0, 0, S, S); x.drawImage(im, (W0 - m) / 2, (H0 - m) / 2, m, m, 0, 0, S, S);
-          var k = Math.min(1, 1280 / Math.max(W0, H0)), w = Math.max(1, Math.round(W0 * k)), h = Math.max(1, Math.round(H0 * k));
-          var c2 = document.createElement('canvas'); c2.width = w; c2.height = h;
-          var x2 = c2.getContext('2d'); x2.fillStyle = '#fff'; x2.fillRect(0, 0, w, h); x2.drawImage(im, 0, 0, w, h);
-          res({ thumb: c.toDataURL('image/jpeg', 0.9).replace(/^data:image\/jpeg;base64,/, ''), hq: c2.toDataURL('image/jpeg', 0.85).replace(/^data:image\/jpeg;base64,/, ''), w: w, h: h, keys: null, custom: true });
-        } catch (e) { rej(e); } finally { URL.revokeObjectURL(u); }
-      };
-      im.onerror = function () { URL.revokeObjectURL(u); rej(new Error('Could not read that image')); };
-      im.src = u;
+      var t = String(text == null ? '' : text).replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+      if (!t.trim()) return rej(new Error('Type some text'));
+      var S = 2, W = 600, PAD = 24, FS = 22, LH = 32, FONT = FS + 'px system-ui, -apple-system, "Segoe UI", Roboto, Arial, "Apple Color Emoji", "Segoe UI Emoji", sans-serif';
+      var c = document.createElement('canvas'), x = c.getContext('2d'); x.font = FONT;
+      var rows = [], maxW = W - 2 * PAD, seg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+      var chars = function (s) { return seg ? Array.from(seg.segment(s), function (g) { return g.segment; }) : Array.from(s); };
+      t.split('\n').forEach(function (para) {
+        var rtl = /^[^\p{L}]*[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(para), line = '';
+        para.split(/(\s+)/).forEach(function (w) {
+          if (!w) return;
+          if (x.measureText(line + w).width <= maxW || !line.trim()) {
+            if (x.measureText(w).width > maxW) chars(w).forEach(function (ch) { if (x.measureText(line + ch).width > maxW && line) { rows.push({ s: line, rtl: rtl }); line = ''; } line += ch; });
+            else line += w;
+          } else { rows.push({ s: line.replace(/\s+$/, ''), rtl: rtl }); line = /^\s+$/.test(w) ? '' : w; }
+        });
+        rows.push({ s: line.replace(/\s+$/, ''), rtl: rtl });
+      });
+      if (rows.length > 120) return rej(new Error('That text is too long for one image (over 120 lines)'));
+      var H = 2 * PAD + rows.length * LH;
+      c.width = W * S; c.height = H * S; x.scale(S, S);
+      x.fillStyle = '#ffffff'; x.fillRect(0, 0, W, H);
+      x.font = FONT; x.fillStyle = '#111b21'; x.textBaseline = 'middle';
+      rows.forEach(function (r, i) {
+        x.direction = r.rtl ? 'rtl' : 'ltr'; x.textAlign = r.rtl ? 'right' : 'left';
+        x.fillText(r.s, r.rtl ? W - PAD : PAD, PAD + i * LH + LH / 2);
+      });
+      c.toBlob(function (b) { if (b) res(new File([b], 'text.png', { type: 'image/png' })); else rej(new Error('Could not draw the text')); }, 'image/png');
     });
   }
-  function cardImageFromUrl(u) {
-    u = String(u || '').trim();
-    if (!/^data:image\//i.test(u)) u = cardNormUrl(u);
-    if (!/^(https?:|data:image\/)/i.test(u)) return Promise.reject(new Error('Not an http(s) image link'));
-    return fetch(u, { credentials: 'omit', referrerPolicy: 'no-referrer' }).then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.blob();
-    }).then(null, function (e) {
-      throw new Error('Could not load the image from that link (' + String(e && e.message || e) + '). WhatsApp\u2019s page blocks many other sites: save the image and choose the file instead.');
-    }).then(cardImageFromBlob);
+  // --- send ---
+  function voSendOptions(kind, caption) {
+    var o = { type: kind === 'voice' ? 'audio' : kind === 'text' ? 'image' : kind, isViewOnce: true, markIsRead: false, waitForAck: false, delay: 0 };
+    if (kind === 'voice') { o.isPtt = true; o.waveform = true; }
+    if ((kind === 'image' || kind === 'video') && caption && String(caption).trim()) o.caption = String(caption).trim();
+    return o;
   }
-  // HQ image of your own: uploaded to WhatsApp's media servers exactly as wa-js does for its previews. Only on Send.
-  function cardUploadHQ(img) {
-    var wa = window.WPP && window.WPP.whatsapp, fns = wa && wa.functions;
-    if (!img || !img.custom || !img.hq || img.w < 140 || img.h < 100) return Promise.resolve(null);
-    if (!fns || typeof fns.uploadThumbnail !== 'function' || !wa.OpaqueData || typeof wa.OpaqueData.createFromBase64Jpeg !== 'function') return Promise.resolve(null);
-    var key = new Uint8Array(32); crypto.getRandomValues(key);
-    var kb = ''; for (var i = 0; i < key.length; i++) kb += String.fromCharCode(key[i]);
-    var info = { key: btoa(kb), timestamp: Math.floor(Date.now() / 1000) }, ctl = new AbortController();
-    return Promise.resolve(wa.OpaqueData.createFromBase64Jpeg(img.hq)).then(function (od) {
-      return fns.uploadThumbnail({ thumbnail: od, mediaType: 'thumbnail-link', mediaKeyInfo: info, uploadOrigin: 1, forwardedFromWeb: false, signal: ctl.signal, timeout: 15000, isViewOnce: false });
-    }).then(function (y) {
-      var e = y && y.mediaEntry; if (!e || !e.directPath) return null;
-      return { mediaKey: e.mediaKey, mediaKeyTimestamp: e.mediaKeyTimestamp, thumbnailDirectPath: e.directPath, thumbnailSha256: y.filehash, thumbnailEncSha256: e.encFilehash };
-    }).then(null, function (e) { logW('link card: HQ image upload failed, sending the small image only', e); return null; });
+  function voFindModel(id) {
+    try {
+      var s = window.WPP.whatsapp.MsgStore, m = s && s.get && s.get(id);
+      if (!m && s && s.getModelsArray) m = s.getModelsArray().filter(function (x) { return x && x.id && serialize(x.id) === id; })[0];
+      return m || null;
+    } catch (e) { return null; }
   }
-  // The card comes only from its own fields; the message text is yours and never feeds it. The click destination goes
-  // into the text only when you ask for it (includeLink === true).
-  function buildCardMessage(p, text, includeLink, uploaded) {
-    var url = p.url, raw = p.raw || {};
-    var body = String(text == null ? '' : text).replace(/\s+$/, '');
-    if (includeLink === true && body.indexOf(url) < 0) body = body ? body + '\n' + url : url;
-    if (!body.trim()) throw new Error('The message is empty: type some text (or tick \u201cAlso put the click destination in the text\u201d)');
-    var lp = { title: p.title || '', description: p.description || '', canonicalUrl: raw.canonicalUrl || url, matchedText: url,
-      richPreviewType: typeof raw.richPreviewType === 'number' ? raw.richPreviewType : 0, doNotPlayInline: raw.doNotPlayInline != null ? !!raw.doNotPlayInline : true };
-    CARD_THUMB_KEYS.forEach(function (k) { lp[k] = raw[k] != null && raw[k] !== '' ? raw[k] : undefined; });
-    if (uploaded) Object.keys(uploaded).forEach(function (k) { lp[k] = uploaded[k]; });
-    if (typeof lp.thumbnail === 'string') lp.thumbnail = lp.thumbnail.replace(/^data:[^,]*,/, '');
-    if (typeof lp.thumbnailHQ === 'string') lp.thumbnailHQ = lp.thumbnailHQ.replace(/^data:[^,]*,/, '');
-    // The HQ image only travels with its upload keys (as wa-js sends it); without them just the small image goes.
-    if (!lp.mediaKey || !lp.thumbnailDirectPath) ['thumbnailHQ', 'thumbnailWidth', 'thumbnailHeight'].concat(CARD_MEDIA_KEYS).forEach(function (k) { lp[k] = undefined; });
-    if (!lp.thumbnail && lp.thumbnailHQ) lp.thumbnail = lp.thumbnailHQ;
-    // The message wa-js's sendTextMessage would build (type chat, subtype url, preview fields on the message), minus
-    // its prepareLinkPreview step, which would fetch the text's first link and merge that preview underneath.
-    var msg = { body: body, type: 'chat', subtype: 'url', urlText: null, urlNumber: null };
-    Object.keys(lp).forEach(function (k) { if (lp[k] !== undefined) msg[k] = lp[k]; });
-    return { text: body, linkPreview: lp, raw: msg };
-  }
-  function sendLinkCard(chatId, p, text, includeLink, img) {
+  // Sends, then reads WhatsApp's own message back: viewOnce is reported from what WhatsApp stored, not assumed.
+  function sendViewOnce(chatId, kind, file, caption) {
     var W = window.WPP;
-    // sendRawMessage, not sendTextMessage: the latter would derive a preview from the message text's first link.
-    if (!W || !W.chat || typeof W.chat.sendRawMessage !== 'function') return Promise.reject(new Error('wa-js sendRawMessage is unavailable'));
-    buildCardMessage(p, text, includeLink); // validate before any upload
-    return cardUploadHQ(img).then(function (up) {
-      var m = buildCardMessage(p, text, includeLink, up);
-      // markIsRead: false - sending must not also mark the chat read (that would send read receipts).
-      return Promise.resolve(W.chat.sendRawMessage(chatId, m.raw, { markIsRead: false, createChat: false }))
-        .then(function (r) { log('sent link card', chatId, m.linkPreview.matchedText, 'shown', m.linkPreview.canonicalUrl, up ? '(HQ image uploaded)' : ''); return { result: r, hq: !!(up || m.linkPreview.mediaKey) }; });
-    });
+    if (!VO_KINDS[kind]) return Promise.reject(new Error('Unknown view once kind: ' + kind));
+    if (!W || !W.chat || typeof W.chat.sendFileMessage !== 'function') return Promise.reject(new Error('wa-js sendFileMessage is unavailable'));
+    var opts = voSendOptions(kind, caption);
+    return Promise.resolve(W.chat.sendFileMessage(chatId, file, opts)).then(function (r) {
+      var id = r && (r.id && (typeof r.id === 'string' ? r.id : serialize(r.id)));
+      var check = function () {
+        var m = id ? voFindModel(id) : null;
+        return { id: id, viewOnce: m ? !!(m.isViewOnce || (m.viewOnce)) : null, type: m ? m.type : null };
+      };
+      return new Promise(function (res) { setTimeout(function () { res(check()); }, 400); });
+    }).then(function (info) { log('sent view once', kind, chatId, info); return info; });
   }
-  function showLinkCard() {
+  function makeVoBtn() {
+    var b = document.createElement('button');
+    b.type = 'button'; b.setAttribute('data-was-vo', '1'); b.title = 'View once (WAS): send a photo, video, voice message or text that opens once';
+    b.setAttribute('aria-label', 'View once (WAS)');
+    b.innerHTML = VO_ICON;
+    b.style.cssText = 'flex:none;display:flex;align-items:center;justify-content:center;width:40px;height:40px;margin:0 2px;padding:0;border:0;border-radius:50%;background:transparent;cursor:pointer;color:inherit';
+    b.onmouseenter = function () { b.style.background = 'rgba(134,150,160,.15)'; };
+    b.onmouseleave = function () { b.style.background = 'transparent'; };
+    b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); showViewOnce(); });
+    return b;
+  }
+  function showViewOnce(startKind) {
     var box = document.createElement('div'); box.className = 'was-root';
-    box.style.cssText = 'background:#0b141a;color:#e9edef;width:660px;max-width:95vw;max-height:92vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
-    box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDD17</span><b style="flex:1">Link card</b></div>' +
-      '<div id="was-card-body" style="padding:12px;display:flex;flex-direction:column;gap:8px"></div>';
-    var body = box.querySelector('#was-card-body');
-    var lab = function (t) { var d = document.createElement('div'); d.style.cssText = 'color:#8696a0'; d.textContent = t; return d; };
-    var inp = function (id, ph) { var i = document.createElement('input'); i.id = id; i.placeholder = ph; i.spellcheck = false; i.style.cssText = UI_S + ';width:100%;box-sizing:border-box'; return i; };
+    box.style.cssText = 'background:#0b141a;color:#e9edef;width:560px;max-width:95vw;max-height:92vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
+    box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="display:flex">' + VO_ICON + '</span><b style="flex:1">View once</b></div>' +
+      '<div id="was-vo-body" style="padding:12px;display:flex;flex-direction:column;gap:8px"></div>';
+    var body = box.querySelector('#was-vo-body');
     var mkb = function (t, fn) { var b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.style.cssText = UI_B; b.onclick = fn; return b; };
-    var field = function (title, el) { var l = document.createElement('label'); l.style.cssText = 'display:flex;flex-direction:column;gap:3px;color:#8696a0;min-width:0'; l.appendChild(document.createTextNode(title)); l.appendChild(el); return l; };
     var hint = function (t) { var d = document.createElement('div'); d.style.cssText = 'color:#8696a0;font-size:11px'; d.textContent = t; return d; };
+    body.appendChild(hint('Opens once for the recipient, then disappears. WhatsApp blocks saving, forwarding and screenshots of it on phones; a camera, another device or a modified client can still capture it.'));
+    // tabs
+    var tabs = document.createElement('div'); tabs.style.cssText = 'display:flex;gap:6px';
+    var panes = {}, tabBtns = {};
+    [['media', 'Photo / video'], ['voice', 'Voice message'], ['text', 'Text']].forEach(function (t) {
+      var b = mkb(t[1], function () { select(t[0]); }); b.id = 'was-vo-tab-' + t[0]; tabBtns[t[0]] = b; tabs.appendChild(b);
+      var p = document.createElement('div'); p.id = 'was-vo-pane-' + t[0]; p.style.cssText = 'display:none;flex-direction:column;gap:8px'; panes[t[0]] = p;
+    });
+    body.appendChild(tabs);
+    Object.keys(panes).forEach(function (k) { body.appendChild(panes[k]); });
 
-    // 1. optional fetch
-    body.appendChild(lab('Fetch a link\u2019s preview (optional)'));
-    var urlRow = document.createElement('div'); urlRow.style.cssText = 'display:flex;gap:6px';
-    var fUrl = inp('was-card-url', 'https://\u2026  (leave empty to make the card yourself)'); fUrl.style.flex = '1';
-    var bFetch = mkb('Fetch', function () { doFetch(); }); bFetch.id = 'was-card-fetch'; bFetch.style.cssText = UI_B + ';background:#128c4a;color:#fff;flex:none';
-    urlRow.appendChild(fUrl); urlRow.appendChild(bFetch); body.appendChild(urlRow);
-    body.appendChild(hint('Fetch fills the title, description and image (and the click destination if it is empty), using WhatsApp\u2019s own preview fetch; wa-js\u2019s third-party preview servers stay blocked. Everything below stays editable.'));
+    // media pane
+    var mFile = document.createElement('input'); mFile.type = 'file'; mFile.accept = 'image/*,video/*'; mFile.id = 'was-vo-file'; mFile.style.display = 'none';
+    var mPick = mkb('Choose photo or video\u2026', function () { mFile.click(); }); mPick.id = 'was-vo-pick';
+    var mPrev = document.createElement('div'); mPrev.id = 'was-vo-mprev'; mPrev.style.cssText = 'min-height:40px;display:flex;justify-content:center;background:#111b21;border-radius:8px;padding:6px';
+    var mInfo = hint(''); mInfo.id = 'was-vo-minfo';
+    var mCap = document.createElement('input'); mCap.id = 'was-vo-caption'; mCap.placeholder = 'Caption (optional)'; mCap.dir = 'auto'; mCap.style.cssText = UI_S + ';width:100%;box-sizing:border-box';
+    [mPick, mFile, hint('Or paste or drop one here. Videos: MP4 (H.264) is what WhatsApp plays everywhere.'), mPrev, mInfo, mCap].forEach(function (e) { panes.media.appendChild(e); });
 
-    // 2. the card
-    var grid = document.createElement('div'); grid.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:8px';
-    var fClick = inp('was-card-click', 'https://\u2026 (required)');
-    var fShown = inp('was-card-shown', 'empty = the click destination\u2019s domain');
-    var fTitle = inp('was-card-title-in', 'optional'); fTitle.dir = 'auto';
-    var fDesc = document.createElement('textarea'); fDesc.id = 'was-card-desc-in'; fDesc.rows = 2; fDesc.placeholder = 'optional'; fDesc.dir = 'auto';
-    fDesc.style.cssText = UI_S + ';width:100%;box-sizing:border-box;resize:vertical;font:12px system-ui';
-    grid.appendChild(field('Click destination \u2014 the link in the message (matchedText)', fClick));
-    grid.appendChild(field('Card domain / shown link \u2014 any; separate from the fetched link and the click destination (canonicalUrl)', fShown));
-    var tl = field('Title', fTitle); tl.style.gridColumn = '1 / span 2'; grid.appendChild(tl);
-    var dl = field('Description', fDesc); dl.style.gridColumn = '1 / span 2'; grid.appendChild(dl);
-    body.appendChild(grid);
+    // voice pane
+    var vRec = mkb('\u25cf Record', function () { toggleRec(); }); vRec.id = 'was-vo-rec'; vRec.style.cssText = UI_B + ';background:#5a1f26;color:#ffb3ba';
+    var vFile = document.createElement('input'); vFile.type = 'file'; vFile.accept = 'audio/*'; vFile.id = 'was-vo-afile'; vFile.style.display = 'none';
+    var vPick = mkb('Or choose an audio file\u2026', function () { vFile.click(); }); vPick.id = 'was-vo-apick';
+    var vRow = document.createElement('div'); vRow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap'; vRow.appendChild(vRec); vRow.appendChild(vPick); vRow.appendChild(vFile);
+    var vTimer = document.createElement('span'); vTimer.id = 'was-vo-timer'; vTimer.style.cssText = 'color:#ffb3ba;font-variant-numeric:tabular-nums'; vRow.appendChild(vTimer);
+    var vAudio = document.createElement('audio'); vAudio.id = 'was-vo-audio'; vAudio.controls = true; vAudio.style.cssText = 'width:100%;display:none';
+    var vInfo = hint(''); vInfo.id = 'was-vo-vinfo';
+    [vRow, hint('Sent as a view once voice message (Ogg Opus, as WhatsApp records them); audio files are converted.'), vAudio, vInfo].forEach(function (e) { panes.voice.appendChild(e); });
 
-    // 3. image
-    body.appendChild(lab('Image'));
-    var imgRow = document.createElement('div'); imgRow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
-    var imgPrev = document.createElement('img'); imgPrev.id = 'was-card-imgprev'; imgPrev.alt = '';
-    imgPrev.style.cssText = 'width:56px;height:56px;object-fit:cover;border-radius:6px;background:#111b21;border:1px solid #2a3942;flex:none';
-    var file = document.createElement('input'); file.type = 'file'; file.accept = 'image/*'; file.id = 'was-card-file'; file.style.display = 'none';
-    var bFile = mkb('Choose file\u2026', function () { file.click(); }); bFile.id = 'was-card-choose';
-    var fImgUrl = inp('was-card-imgurl', 'or an image link'); fImgUrl.style.cssText = UI_S + ';flex:1;min-width:160px';
-    var bImgUrl = mkb('Load', function () { loadImgUrl(); }); bImgUrl.id = 'was-card-imgload';
-    var bNoImg = mkb('No image', function () { image = null; imgInfo.textContent = ''; render(); }); bNoImg.id = 'was-card-noimg';
-    [imgPrev, bFile, file, fImgUrl, bImgUrl, bNoImg].forEach(function (e) { imgRow.appendChild(e); });
-    body.appendChild(imgRow);
-    var imgInfo = hint(''); imgInfo.id = 'was-card-imginfo'; body.appendChild(imgInfo);
-    body.appendChild(hint('Or paste an image here (Ctrl+V). Your own image is sent as a 140\u00d7140 thumbnail plus, when at least 140\u00d7100, a larger version uploaded to WhatsApp on Send (as wa-js does for its previews).'));
-    var err = document.createElement('div'); err.id = 'was-card-err'; err.style.cssText = 'color:#ff8a8a;white-space:pre-wrap';
-    body.appendChild(err);
+    // text pane
+    var tText = document.createElement('textarea'); tText.id = 'was-vo-text'; tText.rows = 4; tText.dir = 'auto'; tText.placeholder = 'Text';
+    tText.style.cssText = UI_S + ';width:100%;box-sizing:border-box;resize:vertical;font:13px system-ui';
+    var tPrev = document.createElement('img'); tPrev.id = 'was-vo-timg'; tPrev.alt = ''; tPrev.style.cssText = 'max-width:100%;display:none;align-self:center;border-radius:6px';
+    [tText, hint('WhatsApp has no view once for text, so it is sent as a view once image of the text.'), tPrev].forEach(function (e) { panes.text.appendChild(e); });
 
-    // 4. preview
-    body.appendChild(lab('Preview'));
-    var pv = document.createElement('div'); pv.style.cssText = 'background:#e7e2dc;border-radius:8px;padding:10px;display:flex;justify-content:center';
-    var card = document.createElement('div'); card.id = 'was-card-preview';
-    card.style.cssText = 'width:330px;max-width:100%;background:#d9fdd3;border-radius:8px;padding:4px;color:#111b21;font:13px system-ui;box-shadow:0 1px .5px rgba(11,20,26,.13)';
-    card.innerHTML = '<div style="background:rgba(11,20,26,.05);border-radius:6px;overflow:hidden;display:flex;gap:0">' +
-      '<img id="was-card-thumb" alt="" style="width:88px;height:88px;object-fit:cover;flex:none;display:none">' +
-      '<div style="padding:6px 8px;min-width:0;display:flex;flex-direction:column;gap:2px;justify-content:center">' +
-      '<div id="was-card-title" dir="auto" style="font-weight:600;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical"></div>' +
-      '<div id="was-card-desc" dir="auto" style="color:#54656f;font-size:12px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical"></div>' +
-      '<div id="was-card-domain-out" style="color:#667781;font-size:12px"></div></div></div>' +
-      '<div id="was-card-opens" style="padding:5px 4px 1px;color:#027eb5;font-size:12px;word-break:break-all"></div>';
-    pv.appendChild(card); body.appendChild(pv);
-    var empty = document.createElement('div'); empty.id = 'was-card-empty'; empty.style.cssText = 'color:#8696a0;text-align:center'; empty.textContent = 'Enter a click destination, or fetch a link.';
-    body.appendChild(empty);
-    var det = document.createElement('details'); det.style.cssText = 'border:1px solid #2a3942;border-radius:8px;padding:6px 10px';
-    var ds = document.createElement('summary'); ds.textContent = 'Details (toJSON)'; ds.style.cssText = 'cursor:pointer;color:#d1d7db'; det.appendChild(ds);
-    var pre = document.createElement('pre'); pre.id = 'was-card-json'; pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;margin:6px 0 0;font:11px ui-monospace,Menlo,Consolas,monospace;color:#d1d7db;max-height:220px;overflow:auto';
-    det.appendChild(pre); body.appendChild(det);
-
-    // 5. message + send
-    body.appendChild(lab('Message text \u2014 yours; links in it never change the card'));
-    var ta = document.createElement('textarea'); ta.id = 'was-card-text'; ta.dir = 'auto'; ta.rows = 2;
-    ta.style.cssText = UI_S + ';width:100%;box-sizing:border-box;resize:vertical;font:13px system-ui'; body.appendChild(ta);
-    var incl = document.createElement('label'); incl.style.cssText = 'display:flex;gap:6px;align-items:center;color:#d1d7db';
-    var fIncl = document.createElement('input'); fIncl.type = 'checkbox'; fIncl.id = 'was-card-inclink'; fIncl.checked = false;
-    incl.appendChild(fIncl); incl.appendChild(document.createTextNode('Also put the click destination in the message text (off: the card\u2019s link comes only from the field above)'));
-    body.appendChild(incl);
-    var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px';
+    var err = document.createElement('div'); err.id = 'was-vo-err'; err.style.cssText = 'color:#ff8a8a;white-space:pre-wrap'; body.appendChild(err);
+    var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:4px';
     var bCancel = mkb('Cancel', function () { close(); });
-    var bJson = mkb('Copy JSON', function () { if (cur) copyText(JSON.stringify(cur.toJSON(), null, 2)).then(function () { toast('Preview JSON copied'); }); }); bJson.id = 'was-card-copyjson';
-    var bLink = mkb('Copy link', function () { if (cur) copyText(cur.url).then(function () { toast('Link copied'); }); }); bLink.id = 'was-card-copylink';
-    var bThumb = mkb('Download image', function () {
-      if (!cur || !cur.thumbnailDataUrl) return;
-      dataURLToBlob(cur.thumbnailDataUrl).then(function (b) { saveBlob(b, 'link-card-' + Date.now() + '.jpg'); toast('Downloaded'); });
-    }); bThumb.id = 'was-card-dlthumb';
-    var bSend = mkb('Send to this chat\u2026', function () { doSend(); }); bSend.id = 'was-card-send'; bSend.style.cssText = UI_B + ';background:#128c4a;color:#fff';
-    [bCancel, bJson, bLink, bThumb, bSend].forEach(function (b) { acts.appendChild(b); });
-    body.appendChild(acts);
+    var bSend = mkb('Send view once\u2026', function () { doSend(); }); bSend.id = 'was-vo-send'; bSend.style.cssText = UI_B + ';background:#128c4a;color:#fff';
+    acts.appendChild(bCancel); acts.appendChild(bSend); body.appendChild(acts);
 
-    var image = null, extra = {}, cur = null, busy = false, actErr = ''; // actErr: last fetch / image / message problem, kept until the next action
+    var tab = 'media', media = null, voice = null, textBlob = null, busy = false, rec = null, recTimer = null, urls = [];
+    var keep = function (u) { urls.push(u); return u; };
     var en = function (b, on) { b.disabled = !on; b.style.opacity = on ? '' : '.5'; b.style.cursor = on ? 'pointer' : 'not-allowed'; };
-    function state() { return { click: fClick.value, shown: fShown.value, title: fTitle.value, description: fDesc.value, image: image, richPreviewType: extra.richPreviewType, doNotPlayInline: extra.doNotPlayInline }; }
-    function render() {
-      cur = null;
-      var hasClick = !!fClick.value.trim();
-      var modelErr = '';
-      if (hasClick) { try { cur = cardModel(state()); } catch (e) { modelErr = String(e && e.message || e); } }
-      err.textContent = [modelErr, actErr].filter(Boolean).join('\n');
-      card.style.display = cur ? '' : 'none'; empty.style.display = cur ? 'none' : '';
-      var tu = cur ? cur.thumbnailDataUrl : (image ? 'data:image/jpeg;base64,' + (image.hq || image.thumb) : null);
-      if (tu) imgPrev.src = tu; else imgPrev.removeAttribute('src');
-      if (cur) {
-        var th = card.querySelector('#was-card-thumb');
-        if (tu) { th.src = tu; th.style.display = ''; } else { th.removeAttribute('src'); th.style.display = 'none'; }
-        card.querySelector('#was-card-title').textContent = cur.title || '';
-        card.querySelector('#was-card-desc').textContent = cur.description || '';
-        card.querySelector('#was-card-domain-out').textContent = cur.domain || '';
-        card.querySelector('#was-card-opens').textContent = 'Link in message: ' + cur.url + (cur.canonicalUrl !== cur.url ? '\nShown link: ' + cur.canonicalUrl : '');
-        card.querySelector('#was-card-opens').style.whiteSpace = 'pre-wrap';
-        var j = cur.toJSON(); if (j.thumbnailDataUrl) j.thumbnailDataUrl = j.thumbnailDataUrl.slice(0, 60) + '\u2026 (' + j.thumbnailDataUrl.length + ' chars)';
-        pre.textContent = JSON.stringify(j, null, 2);
-      } else pre.textContent = '';
-      en(bJson, !!cur); en(bLink, !!cur); en(bThumb, !!(cur && cur.thumbnailDataUrl)); en(bSend, !!cur && !busy); en(bFetch, !busy);
+    function ready() { return tab === 'media' ? !!media : tab === 'voice' ? !!voice : !!textBlob; }
+    function refresh() { Object.keys(tabBtns).forEach(function (k) { tabBtns[k].style.background = k === tab ? '#128c4a' : '#2a3942'; tabBtns[k].style.color = k === tab ? '#fff' : '#e9edef'; panes[k].style.display = k === tab ? 'flex' : 'none'; }); en(bSend, ready() && !busy && !rec); }
+    function select(k) { tab = k; err.textContent = ''; refresh(); }
+    function setMedia(f) {
+      err.textContent = '';
+      var k = voKindOf(f);
+      if (k !== 'image' && k !== 'video') { err.textContent = 'Choose a photo or a video (view once covers those, plus voice messages and text).'; return; }
+      media = { kind: k, file: f };
+      mPrev.innerHTML = '';
+      var el = document.createElement(k === 'image' ? 'img' : 'video'); el.src = keep(URL.createObjectURL(f)); el.style.cssText = 'max-width:100%;max-height:240px;border-radius:6px';
+      if (k === 'video') { el.controls = true; el.muted = true; }
+      mPrev.appendChild(el);
+      mInfo.textContent = (k === 'image' ? 'Photo' : 'Video') + ' \u00b7 ' + (f.name || 'pasted') + ' \u00b7 ' + Math.max(1, Math.round(f.size / 1024)) + ' kB' + (k === 'video' && !/mp4/i.test(f.type) ? ' \u00b7 not MP4: WhatsApp may refuse it or phones may not play it' : '');
+      refresh();
     }
-    function setImage(p, what) {
-      actErr = ''; render();
-      return p.then(function (im) { image = im; imgInfo.textContent = what + ': ' + im.w + '\u00d7' + im.h + (im.custom && (im.w < 140 || im.h < 100) ? ' (small: only the thumbnail is sent)' : ''); render(); },
-        function (e) { actErr = String(e && e.message || e); render(); });
+    function setVoice(blob, label) {
+      err.textContent = ''; vInfo.textContent = 'Converting to a voice message\u2026'; voice = null; busy = true; refresh();
+      return audioToVoiceOgg(blob).then(function (v) {
+        voice = { file: new File([v.blob], 'voice.ogg', { type: 'audio/ogg; codecs=opus' }), seconds: v.seconds };
+        vAudio.src = keep(URL.createObjectURL(v.blob)); vAudio.style.display = '';
+        vInfo.textContent = label + ' \u00b7 ' + v.seconds.toFixed(1) + ' s \u00b7 Ogg Opus voice message, ' + Math.max(1, Math.round(v.blob.size / 1024)) + ' kB';
+      }, function (e) { vInfo.textContent = ''; err.textContent = String(e && e.message || e); })
+        .then(function () { busy = false; refresh(); });
     }
-    function loadImgUrl() { var u = fImgUrl.value.trim(); if (!u) { actErr = 'Enter an image link first.'; render(); return; } setImage(cardImageFromUrl(u), 'Image from link'); }
-    file.onchange = function () { var f = file.files && file.files[0]; if (f) setImage(cardImageFromBlob(f), 'Your image'); file.value = ''; };
-    box.addEventListener('paste', function (e) {
-      var items = e.clipboardData && e.clipboardData.files, f = null;
-      for (var i = 0; items && i < items.length; i++) if (/^image\//.test(items[i].type)) { f = items[i]; break; }
-      e.stopPropagation(); // never reaches WhatsApp's own paste handling
-      if (!f) return;
-      e.preventDefault(); setImage(cardImageFromBlob(f), 'Pasted image');
-    }, true);
-    function doFetch() {
-      var u = fUrl.value.trim();
-      if (!u) { actErr = 'Enter a link to fetch, or fill in the card yourself.'; render(); return; }
-      u = cardNormUrl(u); fUrl.value = u;
-      busy = true; actErr = ''; empty.textContent = 'Fetching the preview\u2026'; render();
-      cardFetch(u).then(function (p) {
-        fTitle.value = p.title || ''; fDesc.value = p.description || '';
-        var im = cardImageFromRaw(p.raw); image = im; imgInfo.textContent = im ? 'Fetched image' + (im.w ? ': ' + im.w + '\u00d7' + im.h : '') : 'The fetched preview has no image';
-        extra = { richPreviewType: p.raw && p.raw.richPreviewType, doNotPlayInline: p.raw && p.raw.doNotPlayInline };
-        if (!fClick.value.trim()) fClick.value = p.url;
-      }, function (e) { actErr = 'No preview: ' + String(e && e.message || e); })
-        .then(function () { busy = false; empty.textContent = 'Enter a click destination, or fetch a link.'; render(); });
+    function toggleRec() {
+      if (rec) { rec.stop(); return; }
+      err.textContent = '';
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') { err.textContent = 'Recording is not available in this browser; choose an audio file instead.'; return; }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        var chunks = [], t0 = Date.now(), mr = new MediaRecorder(stream);
+        rec = mr; vRec.textContent = '\u25a0 Stop'; refresh();
+        recTimer = setInterval(function () { var s = Math.floor((Date.now() - t0) / 1000); vTimer.textContent = Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); }, 250);
+        mr.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+        mr.onstop = function () {
+          clearInterval(recTimer); vTimer.textContent = ''; rec = null; vRec.textContent = '\u25cf Record';
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          setVoice(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }), 'Recording');
+        };
+        mr.start(250);
+      }, function (e) { err.textContent = 'Microphone not available: ' + String(e && e.message || e); });
+    }
+    var tTimer = null;
+    function renderText() {
+      textBlob = null; refresh();
+      var txt = tText.value; if (!txt.trim()) { tPrev.style.display = 'none'; err.textContent = ''; return; }
+      voTextImage(txt).then(function (f) {
+        if (tText.value !== txt) return;
+        textBlob = f; tPrev.src = keep(URL.createObjectURL(f)); tPrev.style.display = ''; err.textContent = ''; refresh();
+      }, function (e) { tPrev.style.display = 'none'; err.textContent = String(e && e.message || e); });
     }
     function doSend() {
-      if (!cur) return;
+      if (!ready() || busy) return;
       var chat = activeChatInfo();
-      if (!chat) { waInfo('Open the chat you want to send the card to first.'); return; }
-      var m;
-      try { m = buildCardMessage(cur, ta.value, fIncl.checked); actErr = ''; render(); } catch (e) { actErr = String(e && e.message || e); render(); return; }
-      var sentImg = image;
-      waConfirm('Send this link card to \u201c' + chat.name + '\u201d?\n\nEveryone in this chat receives it.\n\nText:\n' + m.text + '\n\nCard: ' + (m.linkPreview.title || '(no title)') +
-        '\nLink in message: ' + m.linkPreview.matchedText + (m.linkPreview.canonicalUrl !== m.linkPreview.matchedText ? '\nShown link: ' + m.linkPreview.canonicalUrl : '') +
-        '\nImage: ' + (sentImg ? (sentImg.custom ? 'yours' + (sentImg.w >= 140 && sentImg.h >= 100 ? ' (larger version uploaded to WhatsApp on Send)' : '') : 'fetched') : 'none'), function () {
-        busy = true; render();
-        sendLinkCard(chat.id, cur, ta.value, fIncl.checked, sentImg).then(function (r) { toast('Link card sent' + (sentImg && sentImg.custom && !r.hq ? ' (small image only)' : '')); close(); },
-          function (e) { busy = false; render(); waInfo('Sending failed: ' + String(e && e.message || e)); });
+      if (!chat) { waInfo('Open the chat you want to send to first.'); return; }
+      var kind = tab === 'media' ? media.kind : tab, file = tab === 'media' ? media.file : tab === 'voice' ? voice.file : textBlob;
+      var cap = tab === 'media' ? mCap.value : '';
+      waConfirm('Send this ' + VO_KINDS[kind] + ' as view once to \u201c' + chat.name + '\u201d?\n\nEveryone in this chat can open it once.' +
+        (cap.trim() ? '\nCaption: ' + cap.trim() : '') + (kind === 'voice' ? '\nLength: ' + voice.seconds.toFixed(1) + ' s' : '') +
+        '\nSize: ' + Math.max(1, Math.round(file.size / 1024)) + ' kB', function () {
+        busy = true; refresh();
+        sendViewOnce(chat.id, kind, file, cap).then(function (r) {
+          if (r.viewOnce === true) toast('Sent as view once \u2713');
+          else if (r.viewOnce === false) waInfo('WhatsApp sent it, but NOT as view once (its message has no view once flag). Please tell me which kind you sent.');
+          else toast('Sent \u2014 view once could not be confirmed from WhatsApp\u2019s message');
+          close();
+        }, function (e) { busy = false; refresh(); waInfo('Sending failed: ' + String(e && e.message || e)); });
       });
     }
-    var later = null;
-    [fClick, fShown, fTitle, fDesc].forEach(function (el) { el.addEventListener('input', function () { clearTimeout(later); later = setTimeout(render, 120); }); });
-    var msgEdit = function () { if (/^The message is empty/.test(actErr)) { actErr = ''; render(); } };
-    ta.addEventListener('input', msgEdit); fIncl.addEventListener('change', msgEdit);
-    fUrl.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); doFetch(); } });
-    fImgUrl.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); loadImgUrl(); } });
-    var w = overlay('wa-stealth-card', box, function () { clearTimeout(later); });
+    mFile.onchange = function () { var f = mFile.files && mFile.files[0]; if (f) setMedia(f); mFile.value = ''; };
+    vFile.onchange = function () { var f = vFile.files && vFile.files[0]; if (f) setVoice(f, f.name || 'Audio file'); vFile.value = ''; };
+    var takeFile = function (files) {
+      var f = files && files[0]; if (!f) return false;
+      var k = voKindOf(f);
+      if (k === 'voice') { select('voice'); setVoice(f, f.name || 'Audio file'); } else { select('media'); setMedia(f); }
+      return true;
+    };
+    box.addEventListener('paste', function (e) { e.stopPropagation(); if (e.clipboardData && e.clipboardData.files && e.clipboardData.files.length && takeFile(e.clipboardData.files)) e.preventDefault(); }, true);
+    box.addEventListener('dragover', function (e) { e.preventDefault(); e.stopPropagation(); }, true);
+    box.addEventListener('drop', function (e) { e.preventDefault(); e.stopPropagation(); takeFile(e.dataTransfer && e.dataTransfer.files); }, true);
+    tText.addEventListener('input', function () { clearTimeout(tTimer); tTimer = setTimeout(renderText, 200); });
+    var w = overlay('wa-stealth-viewonce', box, function () {
+      clearTimeout(tTimer); clearInterval(recTimer);
+      if (rec) { try { rec.onstop = null; rec.stop(); rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} rec = null; }
+      urls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
+    });
     shieldKeys(box);
     function close() { if (w.__close) w.__close(); }
-    render();
-    setTimeout(function () { try { fUrl.focus(); } catch (e) {} }, 0);
+    select(startKind && panes[startKind] ? startKind : 'media');
     return w;
   }
 
-  // ----- putting the image into the draft -----
-  function captionBoxes() { return [].filter.call(document.querySelectorAll('div[contenteditable="true"]'), function (x) { return !isOurs(x) && !x.closest('#main footer'); }); }
-  function copyImage(blob) {
-    try {
-      if (!navigator.clipboard || typeof ClipboardItem !== 'function') return Promise.reject(new Error('clipboard unavailable'));
-      return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-    } catch (e) { return Promise.reject(e); }
-  }
-  // Pastes the PNG into the message box, which opens WhatsApp's image editor (caption + send). Resolves 'editor'
-  // when the editor's caption box shows up, else copies the image so you can paste it with Ctrl+V.
-  function insertImageIntoDraft(blob) {
-    var p = composerParts();
-    if (!p) return Promise.reject(new Error('Open a chat first'));
-    var before = captionBoxes();
-    var file;
-    try { file = new File([blob], 'stylized-' + Date.now() + '.png', { type: 'image/png' }); } catch (e) { return Promise.reject(e); }
-    try {
-      var dt = new DataTransfer(); dt.items.add(file);
-      p.input.focus();
-      p.input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-    } catch (e) { logW('paste into the message box failed', e && e.message); }
-    var t0 = Date.now();
-    return new Promise(function (res) {
-      (function poll() {
-        var now = captionBoxes();
-        if (now.some(function (x) { return before.indexOf(x) < 0; })) return res('editor');
-        if (Date.now() - t0 > 2000) return res('unknown');
-        setTimeout(poll, 120);
-      })();
-    }).then(function (how) {
-      if (how === 'editor') return how;
-      return copyImage(blob).then(function () { return 'copied'; }, function () { return 'unknown'; });
-    });
-  }
-
-  // ----- the dialog -----
-  function showStyledText() {
-    var cfg = normalizeStyled(prefs.styledText);
-    var box = document.createElement('div'); box.className = 'was-root';
-    box.style.cssText = 'background:#0b141a;color:#e9edef;width:620px;max-width:95vw;max-height:92vh;overflow:auto;border-radius:12px;border:1px solid #2a3942;font:12px system-ui';
-    box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:12px;background:#111b21;border-bottom:1px solid #2a3942;border-radius:12px 12px 0 0"><span style="font-size:15px">\uD83D\uDE0E</span><b style="flex:1">Stylized text</b></div>' +
-      '<div id="was-sty-body" style="padding:12px;display:flex;flex-direction:column;gap:8px"></div>';
-    var body = box.querySelector('#was-sty-body');
-    var lab = function (t) { var d = document.createElement('div'); d.style.cssText = 'color:#8696a0'; d.textContent = t; return d; };
-    body.appendChild(lab('Heading (optional \u2014 a default name is used when empty)'));
-    var head = document.createElement('input'); head.id = 'was-sty-heading'; head.dir = 'auto'; head.value = cfg.heading; head.placeholder = 'You';
-    head.style.cssText = UI_S + ';width:100%;box-sizing:border-box'; body.appendChild(head);
-    body.appendChild(lab('Text'));
-    var ta = document.createElement('textarea'); ta.id = 'was-sty-text'; ta.dir = 'auto'; ta.rows = 5;
-    ta.placeholder = '*bold* _italic_ ~strike~ `code` ```mono```\n- bullet   1. number   > quote';
-    ta.style.cssText = UI_S + ';width:100%;box-sizing:border-box;resize:vertical;font:13px system-ui'; body.appendChild(ta);
-
-    // Advanced (collapsed)
-    var adv = document.createElement('details'); adv.id = 'was-sty-adv'; adv.style.cssText = 'border:1px solid #2a3942;border-radius:8px;padding:6px 10px';
-    var sum = document.createElement('summary'); sum.textContent = 'Advanced'; sum.style.cssText = 'cursor:pointer;color:#d1d7db'; adv.appendChild(sum);
-    var prow = document.createElement('div'); prow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0';
-    prow.appendChild(document.createTextNode('Preset'));
-    var psel = document.createElement('select'); psel.id = 'was-sty-preset'; psel.style.cssText = UI_S;
-    [['1', '1 \u2014 green (default)'], ['2', '2 \u2014 pink'], ['0', 'None \u2014 set every option']].forEach(function (x) { var o = document.createElement('option'); o.value = x[0]; o.textContent = x[1]; psel.appendChild(o); });
-    psel.value = String(cfg.preset); prow.appendChild(psel);
-    var mkb = function (t, fn) { var b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.style.cssText = UI_B; b.onclick = fn; return b; };
-    var fields = {};
-    var fill = function (n) { STY_KEYS.forEach(function (k) { fields[k].value = STY_SHORTCUTS.indexOf(k) > -1 ? '' : (STY_PRESETS[n][k] || ''); }); refresh(); };
-    prow.appendChild(mkb('Fill from preset 1', function () { fill(1); }));
-    prow.appendChild(mkb('Fill from preset 2', function () { fill(2); }));
-    prow.appendChild(mkb('Clear all', function () { STY_KEYS.forEach(function (k) { fields[k].value = ''; }); refresh(); }));
-    adv.appendChild(prow);
-    var hint = document.createElement('div'); hint.id = 'was-sty-hint'; hint.style.cssText = 'color:#8696a0;font-size:11px;margin:0 0 6px'; adv.appendChild(hint);
-    var groups = {};
-    STY_FIELDS.forEach(function (f) {
-      var g = groups[f[2]];
-      if (!g) {
-        var gt = document.createElement('div'); gt.textContent = f[2]; gt.style.cssText = 'color:#d1d7db;margin:6px 0 2px'; adv.appendChild(gt);
-        g = groups[f[2]] = document.createElement('div'); g.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px'; adv.appendChild(g);
-      }
-      var l = document.createElement('label'); l.style.cssText = 'display:flex;flex-direction:column;gap:2px;color:#aebac1;font-size:11px' + (f[0] === 'font' ? ';grid-column:1/-1' : '');
-      var lt = document.createElement('span'); lt.setAttribute('data-sty-label', f[0]); lt.textContent = f[1];
-      var row = document.createElement('span'); row.style.cssText = 'display:flex;gap:4px;align-items:center';
-      var inp = document.createElement('input'); inp.setAttribute('data-sty-key', f[0]); inp.value = cfg.opts[f[0]] || ''; inp.style.cssText = UI_S + ';flex:1;min-width:0';
-      row.appendChild(inp);
-      if (STY_COLORS.indexOf(f[0]) > -1) { var sw = document.createElement('span'); sw.setAttribute('data-sty-swatch', f[0]); sw.style.cssText = 'width:16px;height:16px;border-radius:4px;border:1px solid rgba(127,127,127,.55);flex:none'; /* not #2a3942: the light theme repaints that */ row.appendChild(sw); }
-      l.appendChild(lt); l.appendChild(row); g.appendChild(l); fields[f[0]] = inp;
-    });
-    body.appendChild(adv);
-
-    // Preview + actions
-    var pv = document.createElement('div'); pv.style.cssText = 'background:#e7e2dc;border-radius:8px;padding:10px;min-height:40px;display:flex;align-items:center;justify-content:center';
-    var img = document.createElement('img'); img.id = 'was-sty-img'; img.alt = 'preview'; img.style.cssText = 'max-width:100%;display:none'; pv.appendChild(img);
-    var err = document.createElement('div'); err.id = 'was-sty-err'; err.style.cssText = 'color:#ff8a8a;white-space:pre-wrap';
-    var meta = document.createElement('div'); meta.id = 'was-sty-meta'; meta.style.cssText = 'color:#8696a0;font-size:11px';
-    body.appendChild(lab('Preview')); body.appendChild(pv); body.appendChild(err); body.appendChild(meta);
-    var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px';
-    var bIns = mkb('Add to draft', function () { act('insert'); }); bIns.id = 'was-sty-insert'; bIns.style.cssText = UI_B + ';background:#128c4a;color:#fff';
-    var bCopy = mkb('Copy image', function () { act('copy'); }); bCopy.id = 'was-sty-copy';
-    var bDl = mkb('Download PNG', function () { act('download'); }); bDl.id = 'was-sty-download';
-    var bCancel = mkb('Cancel', function () { close(); });
-    acts.appendChild(bCancel); acts.appendChild(bDl); acts.appendChild(bCopy); acts.appendChild(bIns);
-    body.appendChild(acts);
-
-    var current = { url: '', err: '' };
-    var readOpts = function () { var o = {}; STY_KEYS.forEach(function (k) { var v = fields[k].value.trim(); if (v) o[k] = v; }); return o; };
-    var presetNow = function () { return +psel.value; };
-    function syncHints() {
-      var p = presetNow();
-      hint.textContent = p ? 'Preset ' + p + ': leave a field empty to keep the preset value (shown faded). Shortcuts: accent = bar + name, padding = both paddings, width = box width, height = fixed height. The box is fixed-width unless shrink is true.'
-        : 'No preset: every option is required (shortcuts count for the options they replace). Tip: "Fill from preset" then edit.';
-      STY_KEYS.forEach(function (k) {
-        var sc = STY_SHORTCUTS.indexOf(k) > -1;
-        fields[k].placeholder = p ? (sc ? (k === 'shrink' ? 'false' : 'optional') : (STY_PRESETS[p][k] || '')) : (sc ? (k === 'shrink' ? 'false (optional)' : 'optional shortcut') : 'required');
-        var lt = adv.querySelector('[data-sty-label="' + k + '"]'); var f = STY_FIELDS.filter(function (x) { return x[0] === k; })[0];
-        lt.textContent = f[1] + (!p && !sc ? ' *' : '');
-        var sw = adv.querySelector('[data-sty-swatch="' + k + '"]');
-        if (sw) { var v = fields[k].value.trim() || (p ? (STY_PRESETS[p][k] || '') : ''); var named = { green: '#1d8755', teal: '#028377', pink: '#d42966' }[v]; sw.style.background = named || (v && CSS.supports('color', v) ? v : 'transparent'); }
-      });
-    }
-    function refresh() {
-      syncHints();
-      try {
-        current.url = styRender(ta.value, head.value, presetNow(), readOpts()); current.err = '';
-        img.src = current.url; img.style.display = '';
-        img.onload = function () { meta.textContent = img.naturalWidth + ' \u00d7 ' + img.naturalHeight + ' px PNG \u00b7 text past \u201cmax rows\u201d is cut with \u2026 (preset 1: 2 rows, preset 2: 3; Infinity = all)'; };
-        err.textContent = '';
-      } catch (e) {
-        current.url = ''; current.err = String(e && e.message || e);
-        img.style.display = 'none'; meta.textContent = ''; err.textContent = current.err;
-      }
-      var ok = !!current.url && !!ta.value.trim();
-      [bIns, bCopy, bDl].forEach(function (b) { b.disabled = !ok; b.style.opacity = ok ? '' : '.5'; b.style.cursor = ok ? 'pointer' : 'not-allowed'; });
-    }
-    var timer = null;
-    var later = function () { clearTimeout(timer); timer = setTimeout(refresh, 150); };
-    [head, ta].concat(STY_KEYS.map(function (k) { return fields[k]; })).forEach(function (el) { el.addEventListener('input', later); });
-    psel.onchange = refresh;
-    function remember() { prefs.styledText = normalizeStyled({ preset: presetNow(), opts: readOpts(), heading: head.value }); return savePrefs(); }
-    function act(kind) {
-      refresh();
-      if (!current.url || !ta.value.trim()) { if (!ta.value.trim()) err.textContent = 'Type some text first.'; return; }
-      remember();
-      dataURLToBlob(current.url).then(function (blob) {
-        if (kind === 'download') { saveBlob(blob, 'stylized-' + Date.now() + '.png'); toast('Downloaded'); return; }
-        if (kind === 'copy') return copyImage(blob).then(function () { toast('Image copied \u2014 paste it anywhere with Ctrl+V'); }, function (e) { waInfo('Copy failed: ' + (e && e.message || e) + '\n\nUse Download PNG instead.'); });
-        close();
-        return insertImageIntoDraft(blob).then(function (how) {
-          if (how === 'editor') toast('Added to your draft \u2014 add a caption if you like, then send');
-          else if (how === 'copied') toast('If WhatsApp\u2019s image editor didn\u2019t open, click the message box and press Ctrl+V (the image is on your clipboard)');
-          else toast('If WhatsApp\u2019s image editor didn\u2019t open, use Copy image or Download PNG');
-        }, function (e) { waInfo(String(e && e.message || e)); });
-      });
-    }
-    var w = overlay('wa-stealth-styled', box, function () { clearTimeout(timer); remember(); });
-    shieldKeys(box);
-    function close() { if (w.__close) w.__close(); }
-    if (cfg.preset === 0 || Object.keys(cfg.opts).length) adv.open = true;
-    refresh();
-    setTimeout(function () { try { ta.focus(); } catch (e) {} }, 0);
-    return w;
-  }
 
   function decorate() {
     // Voice notes and media: decided from WhatsApp's message data first, page markup as a fallback.
@@ -4669,7 +4300,7 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
       });
     });
     try { updateSelBar(); } catch (e) {}
-    try { ensureStyledBtn(); } catch (e) { logE('stylized-text button', e); }
+    try { ensureComposerBtns(); } catch (e) { logE('view-once button', e); }
     // An emptied bar (buttons switched off, nothing left to send) is removed with its layout tweak.
     document.querySelectorAll('[data-was-bar]').forEach(function (b) { if (!b.children.length) b.remove(); });
     // View-once placeholders: explain, never bypass
@@ -4973,13 +4604,19 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
       var info = { filter: rcptFilterActive() ? 'active' : 'not found', sender: !!state.stanzaSend, pendingQuery: !!state.pendingRead, seen: rcpt.seen, rewritten: rcpt.rewritten };
       return { status: rcptFilterActive() || !(W && W.isFullReady) ? 'pass' : 'warn', info: info };
     });
-    step('stylized text renderer (presets 1 / 2, none needs every option)', function () {
-      var a = styRender('WAS *self-test* \u05e9\u05dc\u05d5\u05dd', '', 1, {}), b = styRender('WAS self-test', 'Test', 2, {});
-      if (!/^data:image\/png;base64,/.test(a) || !/^data:image\/png;base64,/.test(b) || a === b) throw new Error('renderer did not return two different PNGs');
-      var noneErr = ''; try { styRender('x', '', 0, {}); } catch (e) { noneErr = e.message; }
-      if (!/preset/i.test(noneErr)) throw new Error('none without options was accepted');
-      var full = styRender('x', '', 0, STY_PRESETS[1]);
-      return { info: { preset1: Math.round(a.length / 1024) + ' kB', preset2: Math.round(b.length / 1024) + ' kB', noneComplete: /^data:image\/png/.test(full), button: !!document.querySelector('[data-was-sty]') } };
+    step('view once: voice encoder and send options', function () {
+      var o = voSendOptions('voice'), i = voSendOptions('image', 'cap'), t = voSendOptions('text');
+      if (!(o.type === 'audio' && o.isPtt === true && o.isViewOnce === true && o.markIsRead === false)) throw new Error('voice options wrong');
+      if (!(i.type === 'image' && i.isViewOnce === true && i.caption === 'cap' && t.type === 'image')) throw new Error('image / text options wrong');
+      var enc = typeof AudioEncoder !== 'undefined';
+      return { status: enc ? 'pass' : 'warn', info: { opusEncoder: enc, button: !!document.querySelector('[data-was-vo]') } };
+    });
+    step('wa-js analytics off and blocked', function () {
+      var on = window.WPPConfig && window.WPPConfig.disableGoogleAnalytics === true, b0 = gaBlock.blocked;
+      var sent = navigator.sendBeacon('https://analytics.google.com/g/collect?v=2&tid=WAS-SELFTEST');
+      if (!gaBlock.active || gaBlock.blocked !== b0 + 1) throw new Error('analytics beacon was not stopped');
+      gaBlock.blocked = b0;
+      return { status: on ? 'pass' : 'warn', info: { configOff: on, beaconStopped: sent === true, stoppedThisSession: gaBlock.blocked } };
     });
     step('wa-js third-party link-preview servers blocked', function () {
       var img = new Image(), u = 'https://was-selftest.invalid/v1/link-preview/fetch-data.png?url=x';
@@ -5209,8 +4846,8 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
         waHookCount: waHookCount, presHookCount: presHookCount, filterSummary: filterSummary, exportConfig: exportConfig, collectSettings: collectSettings,
         applySettings: applySettings, configImportSummary: configImportSummary, normalizePrefs: normalizePrefs, setPref: setPref,
         decorate: decorate, rebuildHistIdx: rebuildHistIdx, histFlags: histFlags, placeButtons: placeButtons, msgMediaKind: msgMediaKind, playedHooked: playedHooked, showMessageHistory: showMessageHistory,
-        quoteImage: quoteImage, styRender: styRender, styOptions: styOptions, normalizeStyled: normalizeStyled, composerParts: composerParts, ensureStyledBtn: ensureStyledBtn,
-        insertImageIntoDraft: insertImageIntoDraft, showStyledText: showStyledText, showLinkCard: showLinkCard, fetchLinkPreview: fetchLinkPreview, LinkPreviewData: LinkPreviewData, cardModel: cardModel, cardShownUrl: cardShownUrl, cardShownDomain: cardShownDomain, cardImageFromRaw: cardImageFromRaw, cardImageFromBlob: cardImageFromBlob, cardImageFromUrl: cardImageFromUrl, cardUploadHQ: cardUploadHQ, cardFetch: cardFetch, buildCardMessage: buildCardMessage, sendLinkCard: sendLinkCard, ensureComposerBtns: ensureComposerBtns, lpLeak: lpLeak, isMeJid: isMeJid, isSelfTarget: isSelfTarget, setMeIds: function (a) { meCache = { at: Date.now() + 1e12, ids: (a || []).slice() }; },
+        composerParts: composerParts, voKindOf: voKindOf, voSendOptions: voSendOptions, voTextImage: voTextImage, audioToVoiceOgg: audioToVoiceOgg, sendViewOnce: sendViewOnce, showViewOnce: showViewOnce, activeChatInfo: activeChatInfo,
+        ensureComposerBtns: ensureComposerBtns, lpLeak: lpLeak, gaBlock: gaBlock, abDecide: abDecide, abState: abState, installAbOverride: installAbOverride, limitsStatusText: limitsStatusText, applyDeviceName: applyDeviceName, deviceState: deviceState, currentDeviceReport: currentDeviceReport, contactInfo: contactInfo, showContactInfo: showContactInfo, platformOfMsgId: platformOfMsgId, applyPresence: applyPresence, isMeJid: isMeJid, isSelfTarget: isSelfTarget, setMeIds: function (a) { meCache = { at: Date.now() + 1e12, ids: (a || []).slice() }; },
         onStanza: onStanza, receiptDecision: receiptDecision, nodeWith: nodeWith, rcptAvail: rcptAvail, bulkRead: bulkRead, bulkPlayed: bulkPlayed, sendOwnReceipt: sendOwnReceipt,
         selectedMsgNodes: selectedMsgNodes, updateSelBar: updateSelBar, waJid: waJid, storeMedia: storeMedia, getMediaFor: getMediaFor, fetchByKeys: fetchByKeys, decryptMedia: decryptMedia, encryptMedia: encryptMedia,
         mediaKeysOf: mediaKeysOf, onWaMediaPut: onWaMediaPut, grabResolved: grabResolved, watchModel: watchModel, rescueMedia: rescueMedia, missingMedia: missingMedia, fetchMissing: fetchMissing,
@@ -5321,11 +4958,15 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
         instances: { duplicates: instance.duplicates, duplicateVersions: instance.duplicateVersions.slice(), ignoredSecondWPP: instance.ignoredWPP },
         metaLoader: { __d: typeof window.__d, require: typeof window.require, guard: Object.assign({}, instance.loader), loaderType: (W && W.loader && W.loader.loaderType) || null },
         wpp: { present: !!W, loader: !!(W && W.loader), isReady: !!(W && W.isReady), isFullReady: !!(W && W.isFullReady), webpackModules: modCount,
-          apis: { openChatAt: !!(W && W.chat && W.chat.openChatAt), openChatBottom: !!(W && W.chat && W.chat.openChatBottom), downloadMedia: !!(W && W.chat && W.chat.downloadMedia), getPnLidEntry: !!(W && W.contact && W.contact.getPnLidEntry), MsgStore: !!(W && W.whatsapp && W.whatsapp.MsgStore) } },
+          apis: { openChatAt: !!(W && W.chat && W.chat.openChatAt), openChatBottom: !!(W && W.chat && W.chat.openChatBottom), downloadMedia: !!(W && W.chat && W.chat.downloadMedia), getPnLidEntry: !!(W && W.contact && W.contact.getPnLidEntry), MsgStore: (function () { try { return !!(W && W.whatsapp && W.whatsapp.MsgStore); } catch (e) { return false; } })() } },
         stealth: { on: state.on, presence: Object.assign({}, config.presence), presenceHooks: presHookCount(), presenceBlocked: state.presenceBlocked, testing: state.testing, internalHooks: waHookCount(), wajsHooks: state.hooks.length - waHookCount(), hooks: state.hooks.slice(), blocked: state.blocked,
           eventsBound: eventsBound, events: Object.assign({}, state.counts), waModuleMarkers: Object.assign({}, state.waMarkers),
           spoof: { visibilityState: document.visibilityState, hidden: document.hidden } },
         linkPreviewServers: { blockActive: !!lpLeak.active, configCleared: !!lpLeak.configCleared, blocked: lpLeak.blocked, hosts: Object.assign({}, lpLeak.hosts), error: lpLeak.error || '' },
+        analytics: { blockActive: !!gaBlock.active, configOff: !!(window.WPPConfig && window.WPPConfig.disableGoogleAnalytics), blocked: gaBlock.blocked, hosts: Object.assign({}, gaBlock.hosts), error: gaBlock.error || '' },
+        waLimits: { installed: abState.installed, error: abState.error, overridden: JSON.parse(JSON.stringify(abState.overridden)), settings: JSON.parse(JSON.stringify(prefs.limits)), namesSeen: Object.keys(abState.seen).length },
+        device: { settings: Object.assign({}, prefs.device), applied: deviceState.applied, error: deviceState.error, reportedNow: currentDeviceReport() },
+        presenceForce: (config.presence || {}).force || 'none',
         receipts: { filterActive: rcptFilterActive(), stanzaSender: !!state.stanzaSend, pendingReadQuery: !!state.pendingRead, seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten), ownChatKnown: meIds().length > 0, ownChatPassed: rcpt.selfPassed || 0,
           receiptsOnHand: rcptTplOrder.length, sentByWas: rcpt.sentOwn, sendFailed: rcpt.ownFailed, lastError: rcpt.lastError },
         outbound: { total: outbound.total, sends: outbound.sends, byTag: Object.assign({}, outbound.byTag), recent: outbound.recent.slice(-10) },
@@ -5734,7 +5375,7 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
 
   // Escape closes the top-most open WAS surface (one per press). Works whatever has focus, except inside the PDF
   // plugin, which swallows keys - its title-bar Close covers that.
-  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-kindovr', 'wa-stealth-msg', 'wa-stealth-styled', 'wa-stealth-card', 'wa-stealth-debug', 'wa-stealth-panel'];
+  var MODAL_IDS = ['wa-stealth-confirm', 'wa-stealth-viewer', 'wa-stealth-player', 'wa-stealth-status', 'wa-stealth-settings', 'wa-stealth-chatovr', 'wa-stealth-kindovr', 'wa-stealth-msg', 'wa-stealth-viewonce', 'wa-stealth-info', 'wa-stealth-debug', 'wa-stealth-panel'];
   function closeTopModal() {
     if (dbg.picking) { stopPicker(); return true; } // Esc cancels element-picking first
     var cands = MODAL_IDS.map(function (id) { return document.getElementById(id); }).filter(Boolean);
@@ -5913,8 +5554,11 @@ function domainOf(u) { return new URL(u).hostname.replace(/^www\./, ''); }
     receipts: function () { return { filterActive: rcptFilterActive(), seen: rcpt.seen, byType: Object.assign({}, rcpt.byType), rewritten: Object.assign({}, rcpt.rewritten), receiptsOnHand: rcptTplOrder.length, sentByWas: rcpt.sentOwn }; },
     outbound: function () { return JSON.parse(JSON.stringify(outbound)); },
     me: function () { return meIds().slice(); },
-    stylizedText: function () { return showStyledText(); },
-    linkCard: function () { return showLinkCard(); },
+    viewOnce: function (kind) { return showViewOnce(kind); },
+    // Contact info for a number / chat id (empty = the open 1:1 chat). info(jid, true) returns the data without a dialog.
+    info: function (jid, dataOnly) { return dataOnly ? contactInfo(jid || (activeChatInfo() || {}).id) : showContactInfo(jid); },
+    // WhatsApp limits: what WAS overrides, and every settings name WhatsApp asked for (to see what a limit is called).
+    waLimits: function () { return { status: limitsStatusText(), overridden: JSON.parse(JSON.stringify(abState.overridden)), seen: JSON.parse(JSON.stringify(abState.seen)) }; },
     markRead: function (ids) { return bulkRead([].concat(ids).map(rcptAvail).filter(Boolean)); },
     markPlayed: function (ids) { return bulkPlayed([].concat(ids).map(rcptAvail).filter(Boolean)); },
     fetchMedia: function (messageId) { var f = fullId(messageId) || messageId; return idb.get(f).then(function (r) { return getMediaFor(f, r, 'manual'); }); },
